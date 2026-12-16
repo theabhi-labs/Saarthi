@@ -3,7 +3,12 @@ import path from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { MainChatBridge } from '@main/chatBridge';
 import { SidecarSupervisor } from '@main/sidecar';
-import { IPC_CHANNELS, type ChatStreamEvent, type SaarthiDesktopApi } from '@shared/contracts';
+import {
+  DEFAULT_UI_PREFERENCES,
+  IPC_CHANNELS,
+  type ChatStreamEvent,
+  type SaarthiDesktopApi,
+} from '@shared/contracts';
 import { BackendSaarthiChatService } from '@renderer/services/chatService';
 import { setChatServiceForTesting, useChatStore } from '@renderer/stores/useChatStore';
 
@@ -85,40 +90,12 @@ describe.skipIf(shouldSkipWithoutVenv)(
           },
         },
         preferences: {
-          get: () =>
-            Promise.resolve({
-              sidebarCollapsed: false,
-              theme: 'dark',
-              reducedMotionMode: 'system',
-              onboardingCompleted: true,
-              closeToTray: false,
-            }),
-          update: () =>
-            Promise.resolve({
-              sidebarCollapsed: false,
-              theme: 'dark',
-              reducedMotionMode: 'system',
-              onboardingCompleted: true,
-              closeToTray: false,
-            }),
+          get: () => Promise.resolve({ ...DEFAULT_UI_PREFERENCES, onboardingCompleted: true }),
+          update: () => Promise.resolve({ ...DEFAULT_UI_PREFERENCES, onboardingCompleted: true }),
         },
         onboarding: {
-          complete: () =>
-            Promise.resolve({
-              sidebarCollapsed: false,
-              theme: 'dark',
-              reducedMotionMode: 'system',
-              onboardingCompleted: true,
-              closeToTray: false,
-            }),
-          reset: () =>
-            Promise.resolve({
-              sidebarCollapsed: false,
-              theme: 'dark',
-              reducedMotionMode: 'system',
-              onboardingCompleted: false,
-              closeToTray: false,
-            }),
+          complete: () => Promise.resolve({ ...DEFAULT_UI_PREFERENCES, onboardingCompleted: true }),
+          reset: () => Promise.resolve({ ...DEFAULT_UI_PREFERENCES, onboardingCompleted: false }),
         },
         system: {
           checkBackendHealth: () =>
@@ -131,6 +108,39 @@ describe.skipIf(shouldSkipWithoutVenv)(
           getSidecarStatus: () => Promise.resolve(supervisor.getStatus()),
           restartSidecar: () => supervisor.restart(),
           onSidecarStatus: () => () => {},
+        },
+        voice: {
+          setCaptureIntent: (payload) =>
+            Promise.resolve({ authorized: true, sessionId: payload.sessionId }),
+          getVoices: () =>
+            Promise.resolve({
+              provider: 'mock_tts',
+              voices: [],
+              hindiAvailable: false,
+              fallbackNotice: null,
+            }),
+          transcribe: (payload) =>
+            Promise.resolve({
+              sessionId: payload.sessionId,
+              transcript: 'mock',
+              languageDetected: 'en',
+              provider: 'mock_stt',
+              model: 'mock',
+              durationMs: payload.durationMs,
+            }),
+          synthesize: (payload) =>
+            Promise.resolve({
+              sessionId: payload.sessionId,
+              audioBase64: '',
+              mimeType: 'audio/wav',
+              voiceId: payload.voiceId ?? 'mock',
+              voiceName: 'Mock Voice',
+              voiceLanguage: 'en-US',
+              provider: 'mock_tts',
+              fallbackUsed: false,
+              fallbackReason: null,
+            }),
+          cancel: (sessionId) => Promise.resolve({ sessionId, cancelled: true }),
         },
         windowControls: {
           minimize: async () => {},

@@ -5,11 +5,24 @@ interface ShortcutHandlers {
   onGoHome: () => void;
   onGoAssistant: () => void;
   onGoSettings: () => void;
+  onTogglePushToTalk?: () => void;
+  onEscapeCancelVoice?: () => void;
 }
 
 export function useKeyboardShortcuts(handlers: ShortcutHandlers): void {
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape' && !event.ctrlKey && !event.shiftKey && !event.altKey) {
+        handlers.onEscapeCancelVoice?.();
+        return;
+      }
+
+      if (event.ctrlKey && event.shiftKey && !event.altKey && event.key.toLowerCase() === 'm') {
+        event.preventDefault();
+        handlers.onTogglePushToTalk?.();
+        return;
+      }
+
       if (!event.ctrlKey || event.shiftKey || event.altKey) {
         return;
       }

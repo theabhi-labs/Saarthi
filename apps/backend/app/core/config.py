@@ -57,6 +57,17 @@ class AppSettings(BaseSettings):
     max_context_chars: int = Field(default=48000, ge=1000, le=200000)
     max_message_chars: int = Field(default=16000, ge=100, le=64000)
 
+    # Voice engine selection (Phase 5: defaults follow provider mode or explicit overrides)
+    voice_stt_provider: Literal["gemini", "mock"] | None = Field(
+        default=None,
+        validation_alias="SAARTHI_VOICE_STT_PROVIDER",
+    )
+    voice_tts_provider: Literal["windows", "mock"] | None = Field(
+        default=None,
+        validation_alias="SAARTHI_VOICE_TTS_PROVIDER",
+    )
+    voice_request_timeout_seconds: float = Field(default=25.0, ge=5.0, le=60.0)
+
     def resolved_auth_token(self) -> str | None:
         """Return the configured runtime session token without exposing SecretStr."""
         token = self.auth_token or self.legacy_auth_token

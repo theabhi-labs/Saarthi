@@ -9,8 +9,11 @@ import { SettingsView } from '@renderer/components/settings/SettingsView';
 import { OnboardingModal } from '@renderer/features/onboarding/OnboardingModal';
 import { useEffectiveReducedMotion } from '@renderer/hooks/useEffectiveReducedMotion';
 import { useKeyboardShortcuts } from '@renderer/hooks/useKeyboardShortcuts';
+import { desktopBridge } from '@renderer/services/desktopBridge';
 import { useAppStore } from '@renderer/stores/useAppStore';
 import { useChatStore } from '@renderer/stores/useChatStore';
+import { useVoiceStore } from '@renderer/stores/useVoiceStore';
+import { isVoiceBusyState } from '@renderer/voice/voiceStateMachine';
 
 export function App(): ReactElement {
   const activeSection = useAppStore((s) => s.activeSection);
@@ -47,11 +50,51 @@ export function App(): ReactElement {
   const clearConversation = useChatStore((s) => s.clearConversation);
   const dismissError = useChatStore((s) => s.dismissError);
 
+  const voiceSessionState = useVoiceStore((s) => s.sessionState);
+  const voiceMicLevel = useVoiceStore((s) => s.micLevel);
+  const pendingTranscript = useVoiceStore((s) => s.pendingTranscript);
+  const transcriptLanguage = useVoiceStore((s) => s.transcriptLanguage);
+  const voiceCatalog = useVoiceStore((s) => s.voiceCatalog);
+  const isLoadingVoices = useVoiceStore((s) => s.isLoadingVoices);
+  const micPermissionStatus = useVoiceStore((s) => s.micPermissionStatus);
+  const voiceError = useVoiceStore((s) => s.voiceError);
+  const ttsNotice = useVoiceStore((s) => s.ttsNotice);
+  const initializeVoiceIntegration = useVoiceStore((s) => s.initializeVoiceIntegration);
+  const refreshVoices = useVoiceStore((s) => s.refreshVoices);
+  const startPushToTalk = useVoiceStore((s) => s.startPushToTalk);
+  const stopPushToTalk = useVoiceStore((s) => s.stopPushToTalk);
+  const confirmTranscript = useVoiceStore((s) => s.confirmTranscript);
+  const discardTranscript = useVoiceStore((s) => s.discardTranscript);
+  const cancelVoice = useVoiceStore((s) => s.cancelVoice);
+  const testVoicePlayback = useVoiceStore((s) => s.testVoicePlayback);
+  const dismissVoiceError = useVoiceStore((s) => s.dismissVoiceError);
+
+  const voiceLiveMode = desktopBridge.isElectronAvailable();
+
   const effectiveReducedMotion = useEffectiveReducedMotion(preferences.reducedMotionMode);
 
   useEffect(() => {
     void hydrate();
-  }, [hydrate]);
+    initializeVoiceIntegration();
+  }, [hydrate, initializeVoiceIntegration]);
+
+  useEffect(() => {
+    if (sidecarStatus?.state === 'ready' && desktopBridge.isElectronAvailable()) {
+      void refreshVoices();
+    }
+  }, [sidecarStatus?.state, refreshVoices]);
+
+  useEffect(() => {
+    const onBeforeUnload = (): void => {
+      if (isVoiceBusyState(useVoiceStore.getState().sessionState)) {
+        void useVoiceStore.getState().cancelVoice();
+      }
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => {
+      window.removeEventListener('beforeunload', onBeforeUnload);
+    };
+  }, []);
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', preferences.theme);
@@ -73,11 +116,32 @@ export function App(): ReactElement {
     setActiveSection('settings');
   }, [setActiveSection]);
 
+  const handleTogglePushToTalk = useCallback(() => {
+    if (!desktopBridge.isElectronAvailable()) {
+      return;
+    }
+    setActiveSection('assistant');
+    if (useVoiceStore.getState().sessionState === 'LISTENING') {
+      void stopPushToTalk();
+    } else {
+      void startPushToTalk();
+    }
+  }, [setActiveSection, startPushToTalk, stopPushToTalk]);
+
+  const handleEscapeCancelVoice = useCallback(() => {
+    const current = useVoiceStore.getState().sessionState;
+    if (isVoiceBusyState(current) || current === 'AWAITING_CONFIRMATION') {
+      void cancelVoice();
+    }
+  }, [cancelVoice]);
+
   useKeyboardShortcuts({
     onToggleSidebar: handleToggleSidebar,
     onGoHome: handleGoHome,
     onGoAssistant: handleGoAssistant,
     onGoSettings: handleGoSettings,
+    onTogglePushToTalk: handleTogglePushToTalk,
+    onEscapeCancelVoice: handleEscapeCancelVoice,
   });
 
   const handleQuickPrompt = (prompt: string): void => {
@@ -136,6 +200,37 @@ export function App(): ReactElement {
             onDismissError={dismissError}
             onClearConversation={clearConversation}
             onSelectVoiceState={setVoiceVisualState}
+            voiceLiveMode={voiceLiveMode}
+            voiceSessionState={voiceSessionState}
+            voiceMicLevel={voiceMicLevel}
+            voiceInputEnabled={preferences.voiceInputEnabled}
+            voiceOutputEnabled={preferences.voiceOutputEnabled}
+            voiceLanguage={preferences.voiceLanguage}
+            pendingTranscript={pendingTranscript}
+            transcriptLanguage={transcriptLanguage}
+            voiceError={voiceError}
+            ttsNotice={ttsNotice}
+            onStartPtt={() => {
+              void startPushToTalk();
+            }}
+            onStopPtt={() => {
+              void stopPushToTalk();
+            }}
+            onConfirmTranscript={(editedText) => {
+              void confirmTranscript(editedText);
+            }}
+            onDiscardTranscript={discardTranscript}
+            onRetakeVoice={() => {
+              discardTranscript();
+              void startPushToTalk();
+            }}
+            onCancelVoice={() => {
+              void cancelVoice();
+            }}
+            onDismissVoiceError={dismissVoiceError}
+            onToggleVoiceOutput={() => {
+              void updatePreferences({ voiceOutputEnabled: !preferences.voiceOutputEnabled });
+            }}
           />
         ) : null}
 
@@ -232,6 +327,12 @@ export function App(): ReactElement {
             aiStatus={aiStatus}
             sidecarStatus={sidecarStatus}
             isRestartingSidecar={isRestartingSidecar}
+            voiceCatalog={voiceCatalog}
+            isLoadingVoices={isLoadingVoices}
+            micPermissionStatus={micPermissionStatus}
+            voiceSessionState={voiceSessionState}
+            ttsNotice={ttsNotice}
+            voiceError={voiceError}
             onSelectTab={setActiveSettingsTab}
             onUpdatePreferences={(patch) => {
               void updatePreferences(patch);
@@ -239,6 +340,12 @@ export function App(): ReactElement {
             onReplayOnboarding={reopenOnboarding}
             onRestartSidecar={() => {
               void restartSidecar();
+            }}
+            onRefreshVoices={() => {
+              void refreshVoices();
+            }}
+            onTestVoice={() => {
+              void testVoicePlayback();
             }}
           />
         ) : null}

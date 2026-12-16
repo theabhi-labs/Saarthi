@@ -11,16 +11,24 @@ import {
   type SaarthiDesktopApi,
   type SidecarStatusPayload,
   type UiPreferences,
+  type VoiceCancelAck,
+  type VoiceCaptureIntentAck,
+  type VoiceCaptureIntentPayload,
+  type VoiceCatalogPayload,
+  type VoiceSynthesizePayload,
+  type VoiceSynthesizeResult,
+  type VoiceTranscribePayload,
+  type VoiceTranscribeResult,
 } from '../shared/contracts';
 
 /**
- * Saarthi Phase 4 Preload Bridge.
+ * Saarthi Phase 5 Preload Bridge.
  * Exposes ONLY narrowly scoped, typed domain operations via contextBridge.
  * Never exposes raw ipcRenderer, arbitrary channel invocation, Node APIs,
  * backend ports, or authentication tokens (NFR-010, NFR-016).
  */
 const saarthiDesktopApi: SaarthiDesktopApi = {
-  phase: 'phase-4-ai-brain',
+  phase: 'phase-5-voice-intelligence',
   app: {
     getInfo: () => ipcRenderer.invoke(IPC_CHANNELS.APP_GET_INFO) as Promise<AppRuntimeInfo>,
   },
@@ -42,6 +50,21 @@ const saarthiDesktopApi: SaarthiDesktopApi = {
         ipcRenderer.removeListener(IPC_CHANNELS.CHAT_STREAM_EVENT, wrapped);
       };
     },
+  },
+  voice: {
+    setCaptureIntent: (payload: VoiceCaptureIntentPayload) =>
+      ipcRenderer.invoke(
+        IPC_CHANNELS.VOICE_SET_CAPTURE_INTENT,
+        payload
+      ) as Promise<VoiceCaptureIntentAck>,
+    getVoices: () =>
+      ipcRenderer.invoke(IPC_CHANNELS.VOICE_GET_VOICES) as Promise<VoiceCatalogPayload>,
+    transcribe: (payload: VoiceTranscribePayload) =>
+      ipcRenderer.invoke(IPC_CHANNELS.VOICE_TRANSCRIBE, payload) as Promise<VoiceTranscribeResult>,
+    synthesize: (payload: VoiceSynthesizePayload) =>
+      ipcRenderer.invoke(IPC_CHANNELS.VOICE_SYNTHESIZE, payload) as Promise<VoiceSynthesizeResult>,
+    cancel: (sessionId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.VOICE_CANCEL, sessionId) as Promise<VoiceCancelAck>,
   },
   preferences: {
     get: () => ipcRenderer.invoke(IPC_CHANNELS.PREFERENCES_GET) as Promise<UiPreferences>,

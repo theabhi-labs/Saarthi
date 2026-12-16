@@ -9,6 +9,7 @@ import {
   RotateCcw,
   Settings2,
   ShieldCheck,
+  Volume2,
 } from 'lucide-react';
 import type {
   AiProviderStatusPayload,
@@ -17,7 +18,11 @@ import type {
   SidecarStatusPayload,
   ThemeMode,
   UiPreferences,
+  VoiceCatalogPayload,
+  VoiceLanguage,
+  VoiceSessionState,
 } from '@shared/contracts';
+import type { MicPermissionStatus } from '@renderer/stores/useVoiceStore';
 import type { SettingsTabId } from '@renderer/types/ui';
 import { Badge } from '@renderer/components/common/Badge';
 
@@ -28,10 +33,18 @@ interface SettingsViewProps {
   aiStatus?: AiProviderStatusPayload | null;
   sidecarStatus?: SidecarStatusPayload | null;
   isRestartingSidecar?: boolean;
+  voiceCatalog?: VoiceCatalogPayload | null;
+  isLoadingVoices?: boolean;
+  micPermissionStatus?: MicPermissionStatus;
+  voiceSessionState?: VoiceSessionState;
+  ttsNotice?: string | null;
+  voiceError?: string | null;
   onSelectTab: (tab: SettingsTabId) => void;
   onUpdatePreferences: (patch: Partial<UiPreferences>) => void;
   onReplayOnboarding: () => void;
   onRestartSidecar?: () => void;
+  onRefreshVoices?: () => void;
+  onTestVoice?: () => void;
 }
 
 const SETTINGS_TABS: Array<{
@@ -43,7 +56,7 @@ const SETTINGS_TABS: Array<{
   { id: 'general', label: 'General', icon: Settings2 },
   { id: 'appearance', label: 'Appearance', icon: Palette },
   { id: 'ai-providers', label: 'AI Providers', icon: Bot, placeholder: true },
-  { id: 'voice', label: 'Voice', icon: Mic, placeholder: true },
+  { id: 'voice', label: 'Voice', icon: Mic },
   { id: 'privacy', label: 'Privacy', icon: Eye },
   { id: 'permissions', label: 'Permissions', icon: Lock },
   { id: 'about', label: 'About Saarthi', icon: Info },
@@ -56,10 +69,18 @@ export function SettingsView({
   aiStatus = null,
   sidecarStatus = null,
   isRestartingSidecar = false,
+  voiceCatalog = null,
+  isLoadingVoices = false,
+  micPermissionStatus = 'unknown',
+  voiceSessionState = 'IDLE',
+  ttsNotice = null,
+  voiceError = null,
   onSelectTab,
   onUpdatePreferences,
   onReplayOnboarding,
   onRestartSidecar,
+  onRefreshVoices,
+  onTestVoice,
 }: SettingsViewProps): ReactElement {
   return (
     <div className="mx-auto grid max-w-5xl gap-5 md:grid-cols-[220px_1fr]">
@@ -273,17 +294,218 @@ export function SettingsView({
 
         {activeTab === 'voice' ? (
           <div className="space-y-4">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-lg font-semibold text-[var(--text-primary)]">Voice</h2>
-              <Badge tone="amber">Placeholder (Phase 4+)</Badge>
+              <Badge tone={preferences.voiceInputEnabled ? 'emerald' : 'neutral'}>
+                {preferences.voiceInputEnabled ? 'Push-to-Talk Enabled' : 'Mic Disabled'}
+              </Badge>
             </div>
-            <p className="text-sm leading-relaxed text-[var(--text-secondary)]">
-              Audio input/output endpoint selection, Push-to-Talk shortcuts, and Gemini Live API
-              streaming are not implemented in Phase 3.
-            </p>
-            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-4 text-xs text-[var(--text-muted)]">
-              Zero microphone streams are opened during Phase 3. Visual orb state previews are
-              available inside the Assistant workspace.
+
+            <div className="space-y-3">
+              <label className="flex items-center justify-between gap-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5">
+                <div>
+                  <div className="text-sm font-medium text-[var(--text-primary)]">
+                    Enable Voice Input (Push-to-Talk)
+                  </div>
+                  <div className="text-xs text-[var(--text-muted)]">
+                    Explicit Push-to-Talk (`Ctrl+Shift+M`) only. Never starts listening in
+                    background.
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={preferences.voiceInputEnabled}
+                  onChange={(event) => {
+                    onUpdatePreferences({ voiceInputEnabled: event.target.checked });
+                  }}
+                  aria-label="Enable Voice Input"
+                  className="h-4 w-4 accent-cyan-400"
+                />
+              </label>
+
+              <label className="flex items-center justify-between gap-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5">
+                <div>
+                  <div className="text-sm font-medium text-[var(--text-primary)]">
+                    Enable Spoken Responses (Local Windows OneCore TTS)
+                  </div>
+                  <div className="text-xs text-[var(--text-muted)]">
+                    Speaks assistant replies sentence-by-sentence offline via Windows
+                    SpeechSynthesis.
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={preferences.voiceOutputEnabled}
+                  onChange={(event) => {
+                    onUpdatePreferences({ voiceOutputEnabled: event.target.checked });
+                  }}
+                  aria-label="Enable Spoken Responses"
+                  className="h-4 w-4 accent-cyan-400"
+                />
+              </label>
+
+              <label className="flex items-center justify-between gap-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5">
+                <div>
+                  <div className="text-sm font-medium text-[var(--text-primary)]">
+                    Auto-Send Transcribed Speech (Opt-In)
+                  </div>
+                  <div className="text-xs text-[var(--text-muted)]">
+                    Off by default so you can review and edit recognized text before sending to
+                    Gemini.
+                  </div>
+                </div>
+                <input
+                  type="checkbox"
+                  checked={preferences.autoSendVoiceTranscript}
+                  onChange={(event) => {
+                    onUpdatePreferences({ autoSendVoiceTranscript: event.target.checked });
+                  }}
+                  aria-label="Auto-Send Voice Transcript"
+                  className="h-4 w-4 accent-cyan-400"
+                />
+              </label>
+            </div>
+
+            <div className="grid gap-3 sm:grid-cols-2">
+              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5">
+                <label
+                  htmlFor="voice-language-select"
+                  className="block text-xs font-semibold text-[var(--text-primary)]"
+                >
+                  Speech Input Language Hint
+                </label>
+                <select
+                  id="voice-language-select"
+                  value={preferences.voiceLanguage}
+                  onChange={(event) => {
+                    onUpdatePreferences({ voiceLanguage: event.target.value as VoiceLanguage });
+                  }}
+                  className="mt-2 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+                >
+                  <option value="auto">Auto Detect (Hindi / Hinglish / English)</option>
+                  <option value="hi">Hindi / Hinglish (Devanagari / Roman)</option>
+                  <option value="en">English (India / Global)</option>
+                </select>
+              </div>
+
+              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5">
+                <label
+                  htmlFor="voice-id-select"
+                  className="block text-xs font-semibold text-[var(--text-primary)]"
+                >
+                  Installed Windows OneCore Voice
+                </label>
+                <select
+                  id="voice-id-select"
+                  value={preferences.voiceId ?? ''}
+                  onChange={(event) => {
+                    onUpdatePreferences({
+                      voiceId: event.target.value ? event.target.value : null,
+                    });
+                  }}
+                  className="mt-2 w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-canvas)] px-2.5 py-1.5 text-xs text-[var(--text-primary)]"
+                >
+                  <option value="">System Default (Prefer en-IN / en-US)</option>
+                  {(voiceCatalog?.voices ?? []).map((voice) => (
+                    <option key={voice.id} value={voice.id}>
+                      {voice.name} ({voice.language})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5">
+              <div className="flex items-center justify-between text-xs">
+                <label
+                  htmlFor="voice-speed-range"
+                  className="font-semibold text-[var(--text-primary)]"
+                >
+                  Speaking Rate
+                </label>
+                <span className="font-mono text-cyan-300">
+                  {preferences.voiceSpeed.toFixed(1)}x
+                </span>
+              </div>
+              <input
+                id="voice-speed-range"
+                type="range"
+                min="0.5"
+                max="2.0"
+                step="0.1"
+                value={preferences.voiceSpeed}
+                onChange={(event) => {
+                  onUpdatePreferences({ voiceSpeed: Number(event.target.value) });
+                }}
+                className="mt-2 w-full accent-cyan-400"
+              />
+            </div>
+
+            <div className="grid gap-2.5 text-xs sm:grid-cols-2">
+              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5">
+                <div className="text-[var(--text-muted)]">Microphone Permission Status</div>
+                <div className="mt-1 font-medium capitalize text-[var(--text-primary)]">
+                  {micPermissionStatus}
+                </div>
+              </div>
+              <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5">
+                <div className="text-[var(--text-muted)]">Hindi Voice Pack (hi-IN)</div>
+                <div className="mt-1 font-medium text-[var(--text-primary)]">
+                  {voiceCatalog === null
+                    ? 'Desktop sidecar required'
+                    : voiceCatalog.hindiAvailable
+                      ? 'Installed'
+                      : 'Not installed on Windows (uses en-IN/en-US fallback)'}
+                </div>
+              </div>
+            </div>
+
+            {voiceCatalog && (!voiceCatalog.hindiAvailable || voiceCatalog.fallbackNotice) ? (
+              <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3.5 py-2.5 text-xs text-amber-200">
+                {ttsNotice ??
+                  voiceCatalog.fallbackNotice ??
+                  'No Windows Hindi (hi-IN) speech voice pack detected. Spoken responses automatically fall back to Indian English (en-IN) / English (en-US).'}
+              </div>
+            ) : null}
+
+            {voiceError ? (
+              <div
+                role="alert"
+                className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-200"
+              >
+                {voiceError}
+              </div>
+            ) : null}
+
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5">
+              <p className="max-w-md text-xs text-[var(--text-muted)]">
+                Audio is recorded in RAM only during active Push-to-Talk, validated across Renderer,
+                Electron Main, and FastAPI, and never saved to disk.
+              </p>
+              <div className="flex items-center gap-2">
+                {onRefreshVoices ? (
+                  <button
+                    type="button"
+                    disabled={isLoadingVoices}
+                    onClick={onRefreshVoices}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] disabled:opacity-50"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+                    Refresh Voices
+                  </button>
+                ) : null}
+                {onTestVoice ? (
+                  <button
+                    type="button"
+                    disabled={voiceSessionState === 'SPEAKING' || isLoadingVoices}
+                    onClick={onTestVoice}
+                    className="inline-flex items-center gap-1.5 rounded-lg bg-gradient-to-r from-cyan-500 to-blue-600 px-3.5 py-1.5 text-xs font-semibold text-slate-950 hover:opacity-95 disabled:opacity-50"
+                  >
+                    <Volume2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    Test Voice
+                  </button>
+                ) : null}
+              </div>
             </div>
           </div>
         ) : null}
@@ -301,9 +523,12 @@ export function SettingsView({
                 saved locally in Electron userData.
               </li>
               <li className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5">
-                <strong className="text-[var(--text-primary)]">Zero Cloud Transfers Yet:</strong>{' '}
-                Chat messages in Phase 3 stay strictly in temporary in-memory mock state and are
-                never uploaded or written to disk.
+                <strong className="text-[var(--text-primary)]">
+                  Voice &amp; Audio Boundaries:
+                </strong>{' '}
+                Push-to-Talk audio stays in memory only, requires an active Main-process permission
+                lease, transfers transiently to Gemini only for explicit transcription, and speaks
+                offline via Windows OneCore.
               </li>
             </ul>
           </div>
@@ -351,7 +576,7 @@ export function SettingsView({
               <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5">
                 <dt className="text-[var(--text-muted)]">Milestone</dt>
                 <dd className="mt-1 font-medium text-[var(--text-primary)]">
-                  Phase 3: Desktop App & UI Foundation
+                  Phase 5: Voice Intelligence System
                 </dd>
               </div>
               <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5">

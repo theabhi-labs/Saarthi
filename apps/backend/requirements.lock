@@ -1,4 +1,4 @@
-﻿annotated-types==0.8.0
+annotated-types==0.8.0
 anyio==4.16.0
 certifi==2026.11.20
 cffi==2.1.1
@@ -46,3 +46,8 @@ urllib3==2.8.1
 uvicorn==0.34.3
 wcwidth==0.9.6
 websockets==17.4
+winrt-runtime==3.2.1
+winrt-Windows.Foundation==3.2.1
+winrt-Windows.Foundation.Collections==3.2.1
+winrt-Windows.Media.SpeechSynthesis==3.2.1
+winrt-Windows.Storage.Streams==3.2.1

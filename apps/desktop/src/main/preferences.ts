@@ -15,6 +15,10 @@ export class PreferencesStore {
     this.filePath = path.join(userDataDir, 'ui-preferences.json');
   }
 
+  public getSnapshot(): UiPreferences {
+    return this.cache ? { ...this.cache } : { ...DEFAULT_UI_PREFERENCES };
+  }
+
   public async load(): Promise<UiPreferences> {
     if (this.cache !== null) {
       return { ...this.cache };

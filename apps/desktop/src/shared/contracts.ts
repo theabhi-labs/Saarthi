@@ -2,12 +2,32 @@ export type ThemeMode = 'dark' | 'light';
 
 export type ReducedMotionMode = 'system' | 'always' | 'off';
 
+export type VoiceLanguage = 'auto' | 'hi' | 'en';
+
+export type VoiceSessionState =
+  | 'IDLE'
+  | 'REQUESTING_PERMISSION'
+  | 'LISTENING'
+  | 'STOPPING_RECORDING'
+  | 'TRANSCRIBING'
+  | 'AWAITING_CONFIRMATION'
+  | 'PROCESSING'
+  | 'SPEAKING'
+  | 'INTERRUPTED'
+  | 'ERROR';
+
 export interface UiPreferences {
   sidebarCollapsed: boolean;
   theme: ThemeMode;
   reducedMotionMode: ReducedMotionMode;
   onboardingCompleted: boolean;
   closeToTray: boolean;
+  voiceInputEnabled: boolean;
+  voiceOutputEnabled: boolean;
+  voiceLanguage: VoiceLanguage;
+  voiceId: string | null;
+  voiceSpeed: number;
+  autoSendVoiceTranscript: boolean;
 }
 
 export const DEFAULT_UI_PREFERENCES: UiPreferences = {
@@ -16,6 +36,12 @@ export const DEFAULT_UI_PREFERENCES: UiPreferences = {
   reducedMotionMode: 'system',
   onboardingCompleted: false,
   closeToTray: false,
+  voiceInputEnabled: true,
+  voiceOutputEnabled: true,
+  voiceLanguage: 'auto',
+  voiceId: null,
+  voiceSpeed: 1.0,
+  autoSendVoiceTranscript: false,
 };
 
 export interface AppRuntimeInfo {
@@ -112,6 +138,74 @@ export type ChatStreamEvent =
       retryable: boolean;
     };
 
+export interface VoiceOption {
+  id: string;
+  name: string;
+  language: string;
+  gender: string;
+  isDefault: boolean;
+}
+
+export interface VoiceCatalogPayload {
+  provider: string;
+  voices: VoiceOption[];
+  hindiAvailable: boolean;
+  fallbackNotice: string | null;
+}
+
+export interface VoiceCaptureIntentPayload {
+  sessionId: string;
+  active: boolean;
+}
+
+export interface VoiceCaptureIntentAck {
+  authorized: boolean;
+  sessionId: string;
+  reason?: string;
+}
+
+export interface VoiceTranscribePayload {
+  sessionId: string;
+  audioBase64: string;
+  mimeType: 'audio/wav';
+  durationMs: number;
+  language: VoiceLanguage;
+}
+
+export interface VoiceTranscribeResult {
+  sessionId: string;
+  transcript: string;
+  languageDetected: string;
+  provider: string;
+  model: string;
+  durationMs: number;
+}
+
+export interface VoiceSynthesizePayload {
+  sessionId: string;
+  text: string;
+  voiceId?: string | null;
+  languageHint: VoiceLanguage;
+  speed: number;
+}
+
+export interface VoiceSynthesizeResult {
+  sessionId: string;
+  audioBase64: string;
+  mimeType: 'audio/wav';
+  voiceId: string;
+  voiceName: string;
+  voiceLanguage: string;
+  provider: string;
+  fallbackUsed: boolean;
+  fallbackReason: string | null;
+}
+
+export interface VoiceCancelAck {
+  sessionId: string;
+  cancelled: boolean;
+}
+
 export const IPC_CHANNELS = {
   APP_GET_INFO: 'saarthi:app:getInfo',
   PREFERENCES_GET: 'saarthi:preferences:get',
@@ -126,6 +220,11 @@ export const IPC_CHANNELS = {
   CHAT_START_STREAM: 'saarthi:chat:startStream',
   CHAT_CANCEL_STREAM: 'saarthi:chat:cancelStream',
   CHAT_STREAM_EVENT: 'saarthi:chat:streamEvent',
+  VOICE_SET_CAPTURE_INTENT: 'saarthi:voice:setCaptureIntent',
+  VOICE_GET_VOICES: 'saarthi:voice:getVoices',
+  VOICE_TRANSCRIBE: 'saarthi:voice:transcribe',
+  VOICE_SYNTHESIZE: 'saarthi:voice:synthesize',
+  VOICE_CANCEL: 'saarthi:voice:cancel',
   WINDOW_MINIMIZE: 'saarthi:window:minimize',
   WINDOW_TOGGLE_MAXIMIZE: 'saarthi:window:toggleMaximize',
   WINDOW_CLOSE: 'saarthi:window:close',
@@ -143,6 +242,13 @@ export interface SaarthiDesktopApi {
     startStream: (payload: ChatStreamRequestPayload) => Promise<ChatStreamAck>;
     cancelStream: (requestId: string) => Promise<ChatCancelAck>;
     onStreamEvent: (listener: (event: ChatStreamEvent) => void) => () => void;
+  };
+  voice: {
+    setCaptureIntent: (payload: VoiceCaptureIntentPayload) => Promise<VoiceCaptureIntentAck>;
+    getVoices: () => Promise<VoiceCatalogPayload>;
+    transcribe: (payload: VoiceTranscribePayload) => Promise<VoiceTranscribeResult>;
+    synthesize: (payload: VoiceSynthesizePayload) => Promise<VoiceSynthesizeResult>;
+    cancel: (sessionId: string) => Promise<VoiceCancelAck>;
   };
   preferences: {
     get: () => Promise<UiPreferences>;

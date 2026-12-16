@@ -109,6 +109,39 @@ function installMockedPreload(
         }),
       onSidecarStatus: () => () => {},
     },
+    voice: {
+      setCaptureIntent: (payload) =>
+        Promise.resolve({ authorized: true, sessionId: payload.sessionId }),
+      getVoices: () =>
+        Promise.resolve({
+          provider: 'mock_tts',
+          voices: [],
+          hindiAvailable: false,
+          fallbackNotice: null,
+        }),
+      transcribe: (payload) =>
+        Promise.resolve({
+          sessionId: payload.sessionId,
+          transcript: 'mock',
+          languageDetected: 'en',
+          provider: 'mock_stt',
+          model: 'mock',
+          durationMs: payload.durationMs,
+        }),
+      synthesize: (payload) =>
+        Promise.resolve({
+          sessionId: payload.sessionId,
+          audioBase64: '',
+          mimeType: 'audio/wav',
+          voiceId: payload.voiceId ?? 'mock',
+          voiceName: 'Mock Voice',
+          voiceLanguage: 'en-US',
+          provider: 'mock_tts',
+          fallbackUsed: false,
+          fallbackReason: null,
+        }),
+      cancel: (sessionId) => Promise.resolve({ sessionId, cancelled: true }),
+    },
     windowControls: {
       minimize: () => Promise.resolve(),
       toggleMaximize: () => Promise.resolve(),

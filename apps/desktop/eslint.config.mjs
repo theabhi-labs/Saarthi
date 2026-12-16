@@ -4,7 +4,13 @@ import reactHooks from 'eslint-plugin-react-hooks';
 
 export default tseslint.config(
   {
-    ignores: ['dist/**', 'dist-electron/**', 'node_modules/**', 'coverage/**'],
+    ignores: [
+      'dist/**',
+      'dist-electron/**',
+      'node_modules/**',
+      'coverage/**',
+      'src/renderer/public/**',
+    ],
   },
   js.configs.recommended,
   ...tseslint.configs.strictTypeChecked,

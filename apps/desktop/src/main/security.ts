@@ -7,6 +7,10 @@ import type {
   ReducedMotionMode,
   ThemeMode,
   UiPreferences,
+  VoiceCaptureIntentPayload,
+  VoiceLanguage,
+  VoiceSynthesizePayload,
+  VoiceTranscribePayload,
 } from '../shared/contracts';
 
 export const RENDERER_CSP_POLICY = [
@@ -28,6 +32,12 @@ const ALLOWED_PREFERENCE_KEYS = new Set<string>([
   'reducedMotionMode',
   'onboardingCompleted',
   'closeToTray',
+  'voiceInputEnabled',
+  'voiceOutputEnabled',
+  'voiceLanguage',
+  'voiceId',
+  'voiceSpeed',
+  'autoSendVoiceTranscript',
 ]);
 
 /**
@@ -200,6 +210,51 @@ export function validatePreferencesPatch(raw: unknown): Partial<UiPreferences> {
     patch.closeToTray = record['closeToTray'];
   }
 
+  if ('voiceInputEnabled' in record) {
+    if (typeof record['voiceInputEnabled'] !== 'boolean') {
+      throw new Error('Invalid voiceInputEnabled value: expected boolean.');
+    }
+    patch.voiceInputEnabled = record['voiceInputEnabled'];
+  }
+
+  if ('voiceOutputEnabled' in record) {
+    if (typeof record['voiceOutputEnabled'] !== 'boolean') {
+      throw new Error('Invalid voiceOutputEnabled value: expected boolean.');
+    }
+    patch.voiceOutputEnabled = record['voiceOutputEnabled'];
+  }
+
+  if ('voiceLanguage' in record) {
+    const lang = record['voiceLanguage'];
+    if (lang !== 'auto' && lang !== 'hi' && lang !== 'en') {
+      throw new Error('Invalid voiceLanguage: expected "auto", "hi", or "en".');
+    }
+    patch.voiceLanguage = lang;
+  }
+
+  if ('voiceId' in record) {
+    const vId = record['voiceId'];
+    if (vId !== null && (typeof vId !== 'string' || vId.length === 0 || vId.length > 256)) {
+      throw new Error('Invalid voiceId value.');
+    }
+    patch.voiceId = vId;
+  }
+
+  if ('voiceSpeed' in record) {
+    const speed = record['voiceSpeed'];
+    if (typeof speed !== 'number' || !Number.isFinite(speed) || speed < 0.5 || speed > 2.0) {
+      throw new Error('Invalid voiceSpeed: expected finite number between 0.5 and 2.0.');
+    }
+    patch.voiceSpeed = Math.round(speed * 100) / 100;
+  }
+
+  if ('autoSendVoiceTranscript' in record) {
+    if (typeof record['autoSendVoiceTranscript'] !== 'boolean') {
+      throw new Error('Invalid autoSendVoiceTranscript value: expected boolean.');
+    }
+    patch.autoSendVoiceTranscript = record['autoSendVoiceTranscript'];
+  }
+
   return patch;
 }
 
@@ -288,4 +343,196 @@ export function validateRequestId(raw: unknown): string {
     throw new Error('Invalid chat requestId.');
   }
   return raw;
+}
+
+const MAX_WAV_BYTES = 2_097_152; // 2 MiB
+const MAX_WAV_B64_CHARS = 2_850_000;
+const MAX_AUDIO_DURATION_MS = 45_000;
+const MIN_AUDIO_DURATION_MS = 100;
+const WAV_DURATION_TOLERANCE_MS = 500;
+
+function isVoiceLanguage(raw: unknown): raw is VoiceLanguage {
+  return raw === 'auto' || raw === 'hi' || raw === 'en';
+}
+
+export function validateVoiceCaptureIntentPayload(raw: unknown): VoiceCaptureIntentPayload {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new Error('Invalid voice capture intent payload.');
+  }
+  const record = raw as Record<string, unknown>;
+  const allowedKeys = new Set(['sessionId', 'active']);
+  for (const key of Object.keys(record)) {
+    if (!allowedKeys.has(key)) {
+      throw new Error(`Invalid voice intent key: "${key}".`);
+    }
+  }
+  const sessionId = record['sessionId'];
+  if (typeof sessionId !== 'string' || !REQUEST_ID_PATTERN.test(sessionId)) {
+    throw new Error('Invalid voice sessionId.');
+  }
+  if (typeof record['active'] !== 'boolean') {
+    throw new Error('Invalid active flag in voice capture intent.');
+  }
+  return { sessionId, active: record['active'] };
+}
+
+/**
+ * Validates voice transcription IPC payload including full RIFF/WAVE header,
+ * 16 kHz mono 16-bit PCM format, 2 MB / 45s bounds, and duration consistency.
+ */
+export function validateVoiceTranscribePayload(raw: unknown): VoiceTranscribePayload {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new Error('Invalid voice transcribe payload: expected plain object.');
+  }
+  const record = raw as Record<string, unknown>;
+  const allowedKeys = new Set(['sessionId', 'audioBase64', 'mimeType', 'durationMs', 'language']);
+  for (const key of Object.keys(record)) {
+    if (!allowedKeys.has(key)) {
+      throw new Error(`Invalid voice transcribe key: "${key}".`);
+    }
+  }
+
+  const sessionId = record['sessionId'];
+  if (typeof sessionId !== 'string' || !REQUEST_ID_PATTERN.test(sessionId)) {
+    throw new Error('Invalid voice sessionId.');
+  }
+  if (record['mimeType'] !== 'audio/wav') {
+    throw new Error('Unsupported voice mimeType: only audio/wav is accepted.');
+  }
+  const durationMs = record['durationMs'];
+  if (
+    typeof durationMs !== 'number' ||
+    !Number.isInteger(durationMs) ||
+    durationMs < MIN_AUDIO_DURATION_MS ||
+    durationMs > MAX_AUDIO_DURATION_MS
+  ) {
+    throw new Error('Voice durationMs out of permitted 100ms..45000ms bounds.');
+  }
+
+  const language = record['language'];
+  if (!isVoiceLanguage(language)) {
+    throw new Error('Invalid voice language: expected "auto", "hi", or "en".');
+  }
+
+  const audioBase64 = record['audioBase64'];
+  if (
+    typeof audioBase64 !== 'string' ||
+    audioBase64.length < 60 ||
+    audioBase64.length > MAX_WAV_B64_CHARS ||
+    !/^[A-Za-z0-9+/]+={0,2}$/.test(audioBase64)
+  ) {
+    throw new Error('Invalid or oversized base64 WAV audio payload.');
+  }
+
+  const buf = Buffer.from(audioBase64, 'base64');
+  if (buf.length < 44 || buf.length > MAX_WAV_BYTES) {
+    throw new Error('Decoded WAV audio exceeds 2 MB cap or is smaller than 44 bytes.');
+  }
+  if (buf.toString('ascii', 0, 4) !== 'RIFF' || buf.toString('ascii', 8, 12) !== 'WAVE') {
+    throw new Error('Malformed WAV audio: missing RIFF/WAVE header.');
+  }
+
+  const riffSize = buf.readUInt32LE(4);
+  if (riffSize + 8 > buf.length) {
+    throw new Error('Malformed WAV audio: RIFF size exceeds payload.');
+  }
+
+  let offset = 12;
+  let fmtFound = false;
+  let dataSize: number | null = null;
+  let audioFormat = 0;
+  let channels = 0;
+  let sampleRate = 0;
+  let bitsPerSample = 0;
+
+  while (offset + 8 <= buf.length) {
+    const chunkId = buf.toString('ascii', offset, offset + 4);
+    const chunkSize = buf.readUInt32LE(offset + 4);
+    const dataStart = offset + 8;
+    const dataEnd = dataStart + chunkSize;
+    if (dataEnd > buf.length) {
+      throw new Error('Malformed WAV audio: subchunk extends past buffer.');
+    }
+    if (chunkId === 'fmt ') {
+      if (chunkSize < 16) {
+        throw new Error('Malformed WAV fmt subchunk.');
+      }
+      audioFormat = buf.readUInt16LE(dataStart);
+      channels = buf.readUInt16LE(dataStart + 2);
+      sampleRate = buf.readUInt32LE(dataStart + 4);
+      bitsPerSample = buf.readUInt16LE(dataStart + 14);
+      fmtFound = true;
+    } else if (chunkId === 'data') {
+      dataSize = chunkSize;
+      break;
+    }
+    offset = dataEnd + (chunkSize % 2);
+  }
+
+  if (!fmtFound || dataSize === null || dataSize === 0) {
+    throw new Error('Malformed WAV audio: missing fmt or non-empty data chunk.');
+  }
+  if (audioFormat !== 1 || channels !== 1 || sampleRate !== 16000 || bitsPerSample !== 16) {
+    throw new Error('Unsupported WAV format: strictly requires 16000 Hz mono 16-bit PCM.');
+  }
+
+  const computedMs = Math.round(dataSize / 32);
+  if (computedMs < MIN_AUDIO_DURATION_MS || computedMs > MAX_AUDIO_DURATION_MS) {
+    throw new Error('WAV PCM duration out of permitted 100ms..45000ms bounds.');
+  }
+  if (Math.abs(computedMs - durationMs) > WAV_DURATION_TOLERANCE_MS) {
+    throw new Error('WAV duration metadata does not match encoded PCM byte length.');
+  }
+
+  return {
+    sessionId,
+    audioBase64,
+    mimeType: 'audio/wav',
+    durationMs,
+    language,
+  };
+}
+
+export function validateVoiceSynthesizePayload(raw: unknown): VoiceSynthesizePayload {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new Error('Invalid voice synthesize payload.');
+  }
+  const record = raw as Record<string, unknown>;
+  const allowedKeys = new Set(['sessionId', 'text', 'voiceId', 'languageHint', 'speed']);
+  for (const key of Object.keys(record)) {
+    if (!allowedKeys.has(key)) {
+      throw new Error(`Invalid voice synthesize key: "${key}".`);
+    }
+  }
+  const sessionId = record['sessionId'];
+  if (typeof sessionId !== 'string' || !REQUEST_ID_PATTERN.test(sessionId)) {
+    throw new Error('Invalid voice sessionId.');
+  }
+  const rawText = record['text'];
+  if (typeof rawText !== 'string' || rawText.trim().length === 0 || rawText.trim().length > 300) {
+    throw new Error('Voice synthesize text must be 1..300 characters.');
+  }
+  const voiceId = record['voiceId'];
+  if (
+    voiceId !== undefined &&
+    voiceId !== null &&
+    (typeof voiceId !== 'string' || voiceId.length === 0 || voiceId.length > 256)
+  ) {
+    throw new Error('Invalid voiceId in synthesis request.');
+  }
+  const languageHint = record['languageHint'];
+  if (!isVoiceLanguage(languageHint)) {
+    throw new Error('Invalid languageHint: expected "auto", "hi", or "en".');
+  }
+  const speed = record['speed'];
+  if (typeof speed !== 'number' || !Number.isFinite(speed) || speed < 0.5 || speed > 2.0) {
+    throw new Error('Invalid speech speed: expected 0.5..2.0.');
+  }
+  return {
+    sessionId,
+    text: rawText.trim(),
+    ...(voiceId !== undefined ? { voiceId } : {}),
+    languageHint,
+    speed,
+  };
 }

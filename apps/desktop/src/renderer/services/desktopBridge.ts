@@ -10,6 +10,14 @@ import {
   type SaarthiDesktopApi,
   type SidecarStatusPayload,
   type UiPreferences,
+  type VoiceCancelAck,
+  type VoiceCaptureIntentAck,
+  type VoiceCaptureIntentPayload,
+  type VoiceCatalogPayload,
+  type VoiceSynthesizePayload,
+  type VoiceSynthesizeResult,
+  type VoiceTranscribePayload,
+  type VoiceTranscribeResult,
 } from '@shared/contracts';
 import '@renderer/types';
 
@@ -154,5 +162,54 @@ export const desktopBridge = {
       return () => {};
     }
     return bridge.chat.onStreamEvent(listener);
+  },
+
+  async setVoiceCaptureIntent(payload: VoiceCaptureIntentPayload): Promise<VoiceCaptureIntentAck> {
+    const bridge = getBridge();
+    if (!bridge) {
+      return {
+        authorized: false,
+        sessionId: payload.sessionId,
+        reason: 'Voice capture requires the Electron desktop shell.',
+      };
+    }
+    return bridge.voice.setCaptureIntent(payload);
+  },
+
+  async getVoiceCatalog(): Promise<VoiceCatalogPayload> {
+    const bridge = getBridge();
+    if (!bridge) {
+      return {
+        provider: 'browser-preview',
+        voices: [],
+        hindiAvailable: false,
+        fallbackNotice: 'Voice synthesis runs inside the Electron + Python sidecar shell.',
+      };
+    }
+    return bridge.voice.getVoices();
+  },
+
+  async transcribeVoice(payload: VoiceTranscribePayload): Promise<VoiceTranscribeResult> {
+    const bridge = getBridge();
+    if (!bridge) {
+      throw new Error('Speech transcription requires the Electron desktop shell.');
+    }
+    return bridge.voice.transcribe(payload);
+  },
+
+  async synthesizeVoice(payload: VoiceSynthesizePayload): Promise<VoiceSynthesizeResult> {
+    const bridge = getBridge();
+    if (!bridge) {
+      throw new Error('Speech synthesis requires the Electron desktop shell.');
+    }
+    return bridge.voice.synthesize(payload);
+  },
+
+  async cancelVoiceSession(sessionId: string): Promise<VoiceCancelAck> {
+    const bridge = getBridge();
+    if (!bridge) {
+      return { sessionId, cancelled: false };
+    }
+    return bridge.voice.cancel(sessionId);
   },
 };

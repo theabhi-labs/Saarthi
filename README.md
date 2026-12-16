@@ -1,6 +1,6 @@
 # Saarthi — Personal AI Operating Assistant
 
-> **Current Project Stage:** Phase 4 (AI Brain Integration & Secure Gemini Connectivity) — Electron Main supervises the authenticated local FastAPI sidecar (`127.0.0.1:0`), mediating SSE streaming responses from `google-genai` (`gemini-3.5-flash-lite` default, configurable via `SAARTHI_GEMINI_MODEL`) or `MockAIProvider` cleanly to the Phase 3 React UI. SQLite conversation persistence, long-term memory, Gemini Live voice audio, and automation tools belong to Phases 5–8.
+> **Current Project Stage:** Phase 5 (Voice Intelligence System) — Electron Main supervises the authenticated local FastAPI sidecar (`127.0.0.1:0`), mediating SSE Gemini chat (`gemini-3.5-flash-lite` default), Main-authoritative Push-to-Talk microphone permissions + 16 kHz PCM WAV Speech-to-Text (`GeminiSTTProvider`), and offline Windows 10/11 OneCore Text-to-Speech (`WindowsOneCoreTTSProvider` via PyWinRT) with editable transcript confirmation and unified Escape / Stop Speaking barge-in. SQLite memory persistence and automation tools remain in Phases 6–8.
 
 **Saarthi** *(originally codenamed JARVIS in Phase 1–2 planning records)* is a production-oriented Windows 10/11 desktop AI assistant designed for natural English, Hindi, and Hinglish interaction, transparent local-first long-term memory, and user-approved multi-step task execution (`docs/01-PRODUCT-VISION.md`).
 
@@ -70,6 +70,12 @@ py -3.12 -m venv .venv
   - [Phase 4 Test Report](file:///c:/Users/Abhishek%20%20Yadav/OneDrive/Desktop/jARVISH/docs/phase-4/PHASE-4-TEST-REPORT.md)
   - [Phase 4 Implementation Report](file:///c:/Users/Abhishek%20%20Yadav/OneDrive/Desktop/jARVISH/docs/phase-4/PHASE-4-IMPLEMENTATION-REPORT.md)
   - [Gemini Configuration Guide](file:///c:/Users/Abhishek%20%20Yadav/OneDrive/Desktop/jARVISH/docs/phase-4/GEMINI-CONFIGURATION.md)
+- **Phase 5 Voice Intelligence System:**
+  - [Phase 5 Architecture Decisions](file:///c:/Users/Abhishek%20%20Yadav/OneDrive/Desktop/jARVISH/docs/phase-5/PHASE-5-ARCHITECTURE-DECISIONS.md)
+  - [Phase 5 Implementation Plan](file:///c:/Users/Abhishek%20%20Yadav/OneDrive/Desktop/jARVISH/docs/phase-5/PHASE-5-IMPLEMENTATION-PLAN.md)
+  - [Phase 5 Implementation Report](file:///c:/Users/Abhishek%20%20Yadav/OneDrive/Desktop/jARVISH/docs/phase-5/PHASE-5-IMPLEMENTATION-REPORT.md)
+  - [Phase 5 Security Report](file:///c:/Users/Abhishek%20%20Yadav/OneDrive/Desktop/jARVISH/docs/phase-5/PHASE-5-SECURITY-REPORT.md)
+  - [Phase 5 Test Report](file:///c:/Users/Abhishek%20%20Yadav/OneDrive/Desktop/jARVISH/docs/phase-5/PHASE-5-TEST-REPORT.md)
 - **Setup & Reference:**
   - [Development Setup Guide](file:///c:/Users/Abhishek%20%20Yadav/OneDrive/Desktop/jARVISH/docs/DEVELOPMENT-SETUP.md)
   - [Development Commands](file:///c:/Users/Abhishek%20%20Yadav/OneDrive/Desktop/jARVISH/docs/DEVELOPMENT-COMMANDS.md)

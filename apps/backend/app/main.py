@@ -12,9 +12,13 @@ from pydantic import BaseModel
 from app.ai.base import AIProvider
 from app.ai.provider_factory import create_ai_provider
 from app.api.chat import router as chat_router
+from app.api.voice import router as voice_router
 from app.core.config import AppSettings, get_settings
 from app.core.logging import configure_logging
 from app.core.security import verify_bearer_auth, verify_loopback_host
+from app.voice.provider_factory import create_stt_provider, create_tts_provider
+from app.voice.stt.base import STTProvider
+from app.voice.tts.base import TTSProvider
 
 logger = logging.getLogger("saarthi.backend")
 
@@ -36,6 +40,8 @@ def create_app(
     *,
     settings: AppSettings | None = None,
     provider_override: AIProvider | None = None,
+    stt_override: STTProvider | None = None,
+    tts_override: TTSProvider | None = None,
     auth_token_override: str | None = None,
     allow_testserver_host: bool = False,
 ) -> FastAPI:
@@ -63,7 +69,14 @@ def create_app(
         if provider_override is not None
         else create_ai_provider(resolved_settings)
     )
+    application.state.stt_provider = (
+        stt_override if stt_override is not None else create_stt_provider(resolved_settings)
+    )
+    application.state.tts_provider = (
+        tts_override if tts_override is not None else create_tts_provider(resolved_settings)
+    )
     application.state.active_requests = {}
+    application.state.active_voice_sessions = {}
     assert isinstance(application.state.active_requests, dict)
     _active_ref: dict[str, asyncio.Event] = application.state.active_requests
     _ = _active_ref
@@ -94,6 +107,9 @@ def create_app(
         active_reqs: dict[str, asyncio.Event] = http_request.app.state.active_requests
         for cancel_event in active_reqs.values():
             cancel_event.set()
+        active_voice: dict[str, asyncio.Event] = http_request.app.state.active_voice_sessions
+        for cancel_event in active_voice.values():
+            cancel_event.set()
         handler: Callable[[], None] | None = getattr(
             http_request.app.state, "shutdown_handler", None
         )
@@ -103,6 +119,7 @@ def create_app(
         return ShutdownResponse(status="shutting_down")
 
     application.include_router(chat_router)
+    application.include_router(voice_router)
 
     logger.info(
         "Initialized Phase 4 FastAPI sidecar (%s v%s, provider=%s)",

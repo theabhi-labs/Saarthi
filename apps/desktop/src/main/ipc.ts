@@ -9,12 +9,26 @@ import {
   type ChatStreamAck,
   type SidecarStatusPayload,
   type UiPreferences,
+  type VoiceCancelAck,
+  type VoiceCaptureIntentAck,
+  type VoiceCatalogPayload,
+  type VoiceSynthesizeResult,
+  type VoiceTranscribeResult,
 } from '../shared/contracts';
 import { checkLocalBackendHealth } from './backendHealth';
 import type { MainChatBridge } from './chatBridge';
 import { PreferencesStore } from './preferences';
-import { isTrustedIpcSender, validateChatStreamPayload, validateRequestId } from './security';
+import {
+  isTrustedIpcSender,
+  validateChatStreamPayload,
+  validateRequestId,
+  validateVoiceCaptureIntentPayload,
+  validateVoiceSynthesizePayload,
+  validateVoiceTranscribePayload,
+} from './security';
 import type { SidecarSupervisor } from './sidecar';
+import type { MainVoiceBridge } from './voiceBridge';
+import type { VoicePermissionManager } from './voicePermissions';
 
 export interface IpcDependencies {
   devOrigin: string | null;
@@ -23,6 +37,8 @@ export interface IpcDependencies {
   getMainWindow: () => BrowserWindow | null;
   sidecarSupervisor: SidecarSupervisor;
   chatBridge: MainChatBridge;
+  voiceBridge: MainVoiceBridge;
+  voicePermissions: VoicePermissionManager;
 }
 
 function assertTrustedSender(
@@ -44,6 +60,8 @@ export function registerIpcHandlers(deps: IpcDependencies): void {
     getMainWindow,
     sidecarSupervisor,
     chatBridge,
+    voiceBridge,
+    voicePermissions,
   } = deps;
 
   ipcMain.handle(IPC_CHANNELS.APP_GET_INFO, (event): AppRuntimeInfo => {
@@ -66,7 +84,11 @@ export function registerIpcHandlers(deps: IpcDependencies): void {
     IPC_CHANNELS.PREFERENCES_UPDATE,
     async (event, rawPatch: unknown): Promise<UiPreferences> => {
       assertTrustedSender(event, devOrigin, bundledIndexPath);
-      return preferencesStore.update(rawPatch);
+      const updated = await preferencesStore.update(rawPatch);
+      if (!updated.voiceInputEnabled) {
+        voicePermissions.revokeLease();
+      }
+      return updated;
     }
   );
 
@@ -127,6 +149,59 @@ export function registerIpcHandlers(deps: IpcDependencies): void {
       assertTrustedSender(event, devOrigin, bundledIndexPath);
       const requestId = validateRequestId(rawRequestId);
       return chatBridge.cancelStream(requestId);
+    }
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.VOICE_SET_CAPTURE_INTENT,
+    async (event, rawPayload: unknown): Promise<VoiceCaptureIntentAck> => {
+      assertTrustedSender(event, devOrigin, bundledIndexPath);
+      const intent = validateVoiceCaptureIntentPayload(rawPayload);
+      if (!intent.active) {
+        voicePermissions.revokeLease(intent.sessionId);
+        return { authorized: false, sessionId: intent.sessionId };
+      }
+      await preferencesStore.load();
+      const auth = voicePermissions.authorizePtt(intent.sessionId, event.sender);
+      return {
+        authorized: auth.authorized,
+        sessionId: intent.sessionId,
+        ...(auth.reason !== undefined ? { reason: auth.reason } : {}),
+      };
+    }
+  );
+
+  ipcMain.handle(IPC_CHANNELS.VOICE_GET_VOICES, async (event): Promise<VoiceCatalogPayload> => {
+    assertTrustedSender(event, devOrigin, bundledIndexPath);
+    return voiceBridge.getVoices();
+  });
+
+  ipcMain.handle(
+    IPC_CHANNELS.VOICE_TRANSCRIBE,
+    async (event, rawPayload: unknown): Promise<VoiceTranscribeResult> => {
+      assertTrustedSender(event, devOrigin, bundledIndexPath);
+      const payload = validateVoiceTranscribePayload(rawPayload);
+      voicePermissions.revokeLease(payload.sessionId);
+      return voiceBridge.transcribe(payload);
+    }
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.VOICE_SYNTHESIZE,
+    async (event, rawPayload: unknown): Promise<VoiceSynthesizeResult> => {
+      assertTrustedSender(event, devOrigin, bundledIndexPath);
+      const payload = validateVoiceSynthesizePayload(rawPayload);
+      return voiceBridge.synthesize(payload);
+    }
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.VOICE_CANCEL,
+    async (event, rawSessionId: unknown): Promise<VoiceCancelAck> => {
+      assertTrustedSender(event, devOrigin, bundledIndexPath);
+      const sessionId = validateRequestId(rawSessionId);
+      voicePermissions.revokeLease(sessionId);
+      return voiceBridge.cancelSession(sessionId);
     }
   );
 

@@ -7,6 +7,30 @@ import {
 } from '@renderer/services/chatService';
 import type { ChatErrorState, ChatMessage } from '@renderer/types/ui';
 
+export interface ChatStreamLifecycleEvent {
+  type: 'start' | 'delta' | 'complete' | 'error' | 'cancelled';
+  messageId: string;
+  delta?: string;
+  fullText?: string;
+}
+
+type ChatStreamObserver = (event: ChatStreamLifecycleEvent) => void;
+
+const streamObservers = new Set<ChatStreamObserver>();
+
+export function subscribeToChatStream(observer: ChatStreamObserver): () => void {
+  streamObservers.add(observer);
+  return () => {
+    streamObservers.delete(observer);
+  };
+}
+
+function notifyStreamObservers(event: ChatStreamLifecycleEvent): void {
+  for (const observer of streamObservers) {
+    observer(event);
+  }
+}
+
 let activeAbortController: AbortController | null = null;
 let injectedService: ChatAssistantService | null = null;
 
@@ -85,11 +109,13 @@ export const useChatStore = create<ChatState>((set, get) => ({
       isStreaming: false,
       error: null,
     }));
+    notifyStreamObservers({ type: 'start', messageId: assistantMsgId });
 
     const appendDelta = (delta: string): void => {
       if (controller.signal.aborted || !delta) {
         return;
       }
+      notifyStreamObservers({ type: 'delta', messageId: assistantMsgId, delta });
       const hasMessage = get().messages.some((m) => m.id === assistantMsgId);
       if (!hasMessage) {
         const streamingMsg: ChatMessage = {
@@ -143,7 +169,14 @@ export const useChatStore = create<ChatState>((set, get) => ({
           isThinking: false,
           isStreaming: false,
         }));
+        notifyStreamObservers({
+          type: 'complete',
+          messageId: assistantMsgId,
+          fullText: reply.content,
+        });
       } else {
+        const finalMsgText =
+          reply.content || get().messages.find((m) => m.id === assistantMsgId)?.content || '';
         set((state) => ({
           messages: state.messages.map((m) =>
             m.id === assistantMsgId
@@ -160,6 +193,11 @@ export const useChatStore = create<ChatState>((set, get) => ({
           isThinking: false,
           isStreaming: false,
         }));
+        notifyStreamObservers({
+          type: 'complete',
+          messageId: assistantMsgId,
+          fullText: finalMsgText,
+        });
       }
     } catch (err) {
       if (controller.signal.aborted) {
@@ -170,6 +208,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           isThinking: false,
           isStreaming: false,
         }));
+        notifyStreamObservers({ type: 'cancelled', messageId: assistantMsgId });
         return;
       }
 
@@ -193,6 +232,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
           ...(streamErr ? { code: streamErr.code } : {}),
         },
       }));
+      notifyStreamObservers({ type: 'error', messageId: assistantMsgId });
     } finally {
       if (activeAbortController === controller) {
         activeAbortController = null;

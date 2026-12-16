@@ -3,9 +3,9 @@
 | Metadata | Value |
 | :--- | :--- |
 | **Document ID** | `DOC-P2-DEPS` |
-| **Audit Date** | 2026-12-16 (Updated Phase 4) |
+| **Audit Date** | 2026-12-16 (Updated Phase 5) |
 | **Frontend Lockfile** | `apps/desktop/package-lock.json` (343 total npm packages, 0 vulnerabilities, 0 GPL/AGPL) |
-| **Backend Lockfile** | `apps/backend/requirements.lock` (46 locked Python packages, 0 AGPL) |
+| **Backend Lockfile** | `apps/backend/requirements.lock` (53 locked Python packages, 0 AGPL) |
 
 ---
 
@@ -90,11 +90,16 @@
 | `pyasn1` / `pyasn1_modules` | `0.6.5` / `0.4.2` | Transitive (`google-auth`) | BSD-2-Clause / BSD | ASN.1 encoding helpers. |
 | `truststore` | `0.10.5` | Transitive (`google-genai`) | MIT | OS certificate store adapter. |
 | `wcwidth` | `0.9.6` | Transitive (`prettytable`) | MIT | Terminal column width calculation. |
+| `winrt-Windows.Foundation` | `3.2.1` | Direct (Runtime) | MIT | PyWinRT async & Foundation ABI bindings for Windows OneCore TTS (added Phase 5). |
+| `winrt-Windows.Foundation.Collections` | `3.2.1` | Direct (Runtime) | MIT | PyWinRT collection ABI bindings for Windows OneCore voice enumeration (added Phase 5). |
+| `winrt-Windows.Media.SpeechSynthesis` | `3.2.1` | Direct (Runtime) | MIT | PyWinRT `SpeechSynthesizer` bindings for offline Windows 10/11 TTS (added Phase 5). |
+| `winrt-Windows.Storage.Streams` | `3.2.1` | Direct (Runtime) | MIT | PyWinRT `DataReader` WAV stream buffer reader for OneCore synthesis output (added Phase 5). |
+| `winrt-runtime` | `3.2.1` | Transitive (`winrt-*`) | MIT | Core PyWinRT C++ runtime projection layer (added Phase 5). |
 
 ---
 
-## 3. Deferred Dependencies (Out of Phase 2–4 Scope)
-The following Phase 1 stack libraries remain **intentionally excluded** through Phase 4:
+## 3. Deferred Dependencies (Out of Phase 2–5 Scope)
+The following Phase 1 stack libraries remain **intentionally excluded** through Phase 5:
 - **3D (Gated/Evaluated Later per `ADR-001` & Phase 3 Scope):** `three`, `@react-three/fiber`.
 - **Persistence & Memory (Phase 5+):** `aiosqlite`.
 - **Automation & Docs (Phase 6–8):** `playwright`, `pywinauto`, `pypdf` / `pdfplumber` *(explicitly NOT AGPL `PyMuPDF`)*, `send2trash`.

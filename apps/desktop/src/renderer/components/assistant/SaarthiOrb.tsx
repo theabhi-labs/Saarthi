@@ -1,10 +1,15 @@
 import type { ReactElement } from 'react';
 import { motion } from 'framer-motion';
+import type { VoiceSessionState } from '@shared/contracts';
 import type { VoiceVisualState } from '@renderer/types/ui';
+import { formatVoiceStateLabel } from '@renderer/voice/voiceStateMachine';
 
 interface SaarthiOrbProps {
   state: VoiceVisualState;
   reducedMotion: boolean;
+  sessionState?: VoiceSessionState;
+  micLevel?: number;
+  liveMode?: boolean;
 }
 
 const STATE_STYLES: Record<
@@ -49,14 +54,27 @@ const STATE_STYLES: Record<
   },
 };
 
-export function SaarthiOrb({ state, reducedMotion }: SaarthiOrbProps): ReactElement {
+export function SaarthiOrb({
+  state,
+  reducedMotion,
+  sessionState,
+  micLevel = 0,
+  liveMode = false,
+}: SaarthiOrbProps): ReactElement {
   const style = STATE_STYLES[state];
+  const displayLabel = liveMode && sessionState ? formatVoiceStateLabel(sessionState) : style.label;
+  const dynamicScale =
+    reducedMotion || !liveMode || sessionState !== 'LISTENING'
+      ? reducedMotion
+        ? 1
+        : style.scale
+      : 1 + Math.min(0.14, micLevel * 0.2);
 
   return (
     <div
       className="flex flex-col items-center justify-center py-3"
       role="img"
-      aria-label={`Saarthi voice visual state: ${style.label}`}
+      aria-label={`Saarthi voice state: ${displayLabel}`}
     >
       <div className="relative flex h-28 w-28 items-center justify-center">
         {/* Outer orbital ring (pure SVG/CSS, zero Three.js) */}
@@ -74,8 +92,8 @@ export function SaarthiOrb({ state, reducedMotion }: SaarthiOrbProps): ReactElem
         </svg>
 
         <motion.div
-          animate={reducedMotion ? { scale: 1 } : { scale: style.scale }}
-          transition={{ duration: 0.25, ease: 'easeOut' }}
+          animate={{ scale: dynamicScale }}
+          transition={{ duration: 0.2, ease: 'easeOut' }}
           className={`flex h-20 w-20 items-center justify-center rounded-full border-2 bg-gradient-to-br shadow-lg ${style.ring} ${style.core}`}
         >
           <span className="text-xs font-semibold tracking-wider text-slate-100 uppercase">
@@ -83,7 +101,7 @@ export function SaarthiOrb({ state, reducedMotion }: SaarthiOrbProps): ReactElem
           </span>
         </motion.div>
       </div>
-      <span className="mt-2 text-xs font-medium text-[var(--text-secondary)]">{style.label}</span>
+      <span className="mt-2 text-xs font-medium text-[var(--text-secondary)]">{displayLabel}</span>
     </div>
   );
 }

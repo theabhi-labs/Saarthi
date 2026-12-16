@@ -11,10 +11,14 @@ import {
   resolveDevServerUrl,
 } from './security';
 import { SidecarSupervisor } from './sidecar';
+import { MainVoiceBridge } from './voiceBridge';
+import { VoicePermissionManager } from './voicePermissions';
 
 let mainWindow: BrowserWindow | null = null;
 let sidecarSupervisor: SidecarSupervisor | null = null;
 let chatBridge: MainChatBridge | null = null;
+let voiceBridge: MainVoiceBridge | null = null;
+let voicePermissions: VoicePermissionManager | null = null;
 let shutdownCompleted = false;
 let shutdownInProgress = false;
 
@@ -77,11 +81,55 @@ if (!singleInstanceLock) {
     }
   });
 
-  void app.whenReady().then(() => {
+  void app.whenReady().then(async () => {
     const devOrigin = resolveDevServerUrl(process.env['VITE_DEV_SERVER_URL'], app.isPackaged);
     const bundledIndexPath = path.join(__dirname, '../renderer/index.html');
     const cspPolicy = getRendererCspPolicy(devOrigin);
     const preferencesStore = new PreferencesStore(app.getPath('userData'));
+    await preferencesStore.load();
+
+    voicePermissions = new VoicePermissionManager({
+      devOrigin,
+      bundledIndexPath,
+      isVoiceInputEnabled: () => preferencesStore.getSnapshot().voiceInputEnabled,
+    });
+
+    session.defaultSession.setPermissionCheckHandler(
+      (webContents, permission, requestingOrigin, details) => {
+        if (!voicePermissions) {
+          return false;
+        }
+        return voicePermissions.evaluatePermissionCheck({
+          webContentsId: webContents?.id ?? null,
+          permission,
+          requestingOrigin,
+          requestingUrl: details.requestingUrl,
+          isMainFrame: details.isMainFrame,
+          ...(details.mediaType !== undefined ? { mediaType: details.mediaType } : {}),
+        });
+      }
+    );
+
+    session.defaultSession.setPermissionRequestHandler(
+      (webContents, permission, callback, details) => {
+        if (!voicePermissions) {
+          callback(false);
+          return;
+        }
+        const mediaTypesRaw = (details as { mediaTypes?: unknown }).mediaTypes;
+        const mediaTypes = Array.isArray(mediaTypesRaw)
+          ? mediaTypesRaw.filter((item): item is string => typeof item === 'string')
+          : undefined;
+        const allowed = voicePermissions.evaluatePermissionRequest({
+          webContentsId: webContents.id,
+          permission,
+          requestingUrl: details.requestingUrl,
+          isMainFrame: details.isMainFrame,
+          ...(mediaTypes !== undefined ? { mediaTypes } : {}),
+        });
+        callback(allowed);
+      }
+    );
 
     session.defaultSession.webRequest.onHeadersReceived((details, callback) => {
       callback({
@@ -96,6 +144,8 @@ if (!singleInstanceLock) {
       isPackaged: app.isPackaged,
       resourcesPath: process.resourcesPath,
       beforeStop: () => {
+        voicePermissions?.revokeLease();
+        voiceBridge?.cancelAll();
         chatBridge?.cancelAll();
       },
       onStatusChange: (status) => {
@@ -105,6 +155,7 @@ if (!singleInstanceLock) {
       },
     });
     chatBridge = new MainChatBridge(() => sidecarSupervisor?.getConnectionConfig() ?? null);
+    voiceBridge = new MainVoiceBridge(() => sidecarSupervisor?.getConnectionConfig() ?? null);
 
     registerIpcHandlers({
       devOrigin,
@@ -113,6 +164,8 @@ if (!singleInstanceLock) {
       getMainWindow: () => mainWindow,
       sidecarSupervisor,
       chatBridge,
+      voiceBridge,
+      voicePermissions,
     });
 
     createMainWindow(devOrigin, bundledIndexPath);
@@ -134,6 +187,8 @@ if (!singleInstanceLock) {
       return;
     }
     shutdownInProgress = true;
+    voicePermissions?.revokeLease();
+    voiceBridge?.cancelAll();
     const stopPromise = sidecarSupervisor ? sidecarSupervisor.stop() : Promise.resolve();
     void stopPromise.finally(() => {
       shutdownCompleted = true;
