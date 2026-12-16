@@ -1,0 +1,108 @@
+"""Standardized, provider-agnostic AI request, response, and stream schemas."""
+
+from __future__ import annotations
+
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+ChatRole = Literal["user", "assistant"]
+
+
+class ConversationTurnMessage(BaseModel):
+    """Single historical user or assistant turn supplied as conversation context."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    role: ChatRole
+    content: str = Field(min_length=1, max_length=16000)
+
+    @field_validator("content")
+    @classmethod
+    def strip_and_reject_blank(cls, value: str) -> str:
+        trimmed = value.strip()
+        if not trimmed:
+            raise ValueError("Conversation history message content cannot be blank.")
+        return trimmed
+
+
+class ChatGenerationRequest(BaseModel):
+    """Validated chat generation request (system instructions are never client-supplied)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    request_id: str = Field(min_length=4, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    message: str = Field(min_length=1, max_length=16000)
+    history: list[ConversationTurnMessage] = Field(default_factory=list, max_length=40)
+    model: str | None = Field(default=None, min_length=3, max_length=80)
+    temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+
+    @field_validator("message")
+    @classmethod
+    def validate_non_blank_message(cls, value: str) -> str:
+        trimmed = value.strip()
+        if not trimmed:
+            raise ValueError("Message cannot be empty or whitespace only.")
+        return trimmed
+
+
+class UsageMetadata(BaseModel):
+    """Token accounting metadata reported by the provider when available."""
+
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    total_tokens: int | None = None
+
+
+class ChatGenerationResponse(BaseModel):
+    """Non-streaming AI response envelope."""
+
+    request_id: str
+    content: str
+    provider: str
+    model: str
+    usage: UsageMetadata | None = None
+    finish_reason: str = "stop"
+
+
+class StreamDeltaEvent(BaseModel):
+    """Incremental text token delta emitted during SSE streaming."""
+
+    event_type: Literal["delta"] = "delta"
+    request_id: str
+    delta: str
+
+
+class StreamCompleteEvent(BaseModel):
+    """Terminal completion event emitted after all chunks are flushed."""
+
+    event_type: Literal["complete"] = "complete"
+    request_id: str
+    provider: str
+    model: str
+    usage: UsageMetadata | None = None
+    finish_reason: str = "stop"
+
+
+class StreamErrorEvent(BaseModel):
+    """Safe standardized error event emitted over SSE."""
+
+    event_type: Literal["error"] = "error"
+    request_id: str
+    code: str
+    message: str
+    retryable: bool
+
+
+StreamEvent = StreamDeltaEvent | StreamCompleteEvent | StreamErrorEvent
+
+
+class AIProviderStatus(BaseModel):
+    """Safe runtime readiness report for the configured AI provider (never exposes keys)."""
+
+    provider: str
+    configured: bool
+    ready: bool
+    default_model: str
+    status: Literal["ready", "missing_credentials", "misconfigured", "mock_mode"]
+    message: str

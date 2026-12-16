@@ -1,0 +1,79 @@
+import { contextBridge, ipcRenderer, type IpcRendererEvent } from 'electron';
+import {
+  IPC_CHANNELS,
+  type AiProviderStatusPayload,
+  type AppRuntimeInfo,
+  type BackendHealthStatus,
+  type ChatCancelAck,
+  type ChatStreamAck,
+  type ChatStreamEvent,
+  type ChatStreamRequestPayload,
+  type SaarthiDesktopApi,
+  type SidecarStatusPayload,
+  type UiPreferences,
+} from '../shared/contracts';
+
+/**
+ * Saarthi Phase 4 Preload Bridge.
+ * Exposes ONLY narrowly scoped, typed domain operations via contextBridge.
+ * Never exposes raw ipcRenderer, arbitrary channel invocation, Node APIs,
+ * backend ports, or authentication tokens (NFR-010, NFR-016).
+ */
+const saarthiDesktopApi: SaarthiDesktopApi = {
+  phase: 'phase-4-ai-brain',
+  app: {
+    getInfo: () => ipcRenderer.invoke(IPC_CHANNELS.APP_GET_INFO) as Promise<AppRuntimeInfo>,
+  },
+  ai: {
+    getStatus: () =>
+      ipcRenderer.invoke(IPC_CHANNELS.AI_GET_STATUS) as Promise<AiProviderStatusPayload>,
+  },
+  chat: {
+    startStream: (payload: ChatStreamRequestPayload) =>
+      ipcRenderer.invoke(IPC_CHANNELS.CHAT_START_STREAM, payload) as Promise<ChatStreamAck>,
+    cancelStream: (requestId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.CHAT_CANCEL_STREAM, requestId) as Promise<ChatCancelAck>,
+    onStreamEvent: (listener: (event: ChatStreamEvent) => void) => {
+      const wrapped = (_ipcEvent: IpcRendererEvent, event: ChatStreamEvent): void => {
+        listener(event);
+      };
+      ipcRenderer.on(IPC_CHANNELS.CHAT_STREAM_EVENT, wrapped);
+      return () => {
+        ipcRenderer.removeListener(IPC_CHANNELS.CHAT_STREAM_EVENT, wrapped);
+      };
+    },
+  },
+  preferences: {
+    get: () => ipcRenderer.invoke(IPC_CHANNELS.PREFERENCES_GET) as Promise<UiPreferences>,
+    update: (patch) =>
+      ipcRenderer.invoke(IPC_CHANNELS.PREFERENCES_UPDATE, patch) as Promise<UiPreferences>,
+  },
+  onboarding: {
+    complete: () => ipcRenderer.invoke(IPC_CHANNELS.ONBOARDING_COMPLETE) as Promise<UiPreferences>,
+    reset: () => ipcRenderer.invoke(IPC_CHANNELS.ONBOARDING_RESET) as Promise<UiPreferences>,
+  },
+  system: {
+    checkBackendHealth: () =>
+      ipcRenderer.invoke(IPC_CHANNELS.SYSTEM_CHECK_BACKEND) as Promise<BackendHealthStatus>,
+    getSidecarStatus: () =>
+      ipcRenderer.invoke(IPC_CHANNELS.SYSTEM_GET_SIDECAR_STATUS) as Promise<SidecarStatusPayload>,
+    restartSidecar: () =>
+      ipcRenderer.invoke(IPC_CHANNELS.SYSTEM_RESTART_SIDECAR) as Promise<SidecarStatusPayload>,
+    onSidecarStatus: (listener: (status: SidecarStatusPayload) => void) => {
+      const wrapped = (_ipcEvent: IpcRendererEvent, status: SidecarStatusPayload): void => {
+        listener(status);
+      };
+      ipcRenderer.on(IPC_CHANNELS.SYSTEM_SIDECAR_STATUS_EVENT, wrapped);
+      return () => {
+        ipcRenderer.removeListener(IPC_CHANNELS.SYSTEM_SIDECAR_STATUS_EVENT, wrapped);
+      };
+    },
+  },
+  windowControls: {
+    minimize: () => ipcRenderer.invoke(IPC_CHANNELS.WINDOW_MINIMIZE) as Promise<void>,
+    toggleMaximize: () => ipcRenderer.invoke(IPC_CHANNELS.WINDOW_TOGGLE_MAXIMIZE) as Promise<void>,
+    close: () => ipcRenderer.invoke(IPC_CHANNELS.WINDOW_CLOSE) as Promise<void>,
+  },
+};
+
+contextBridge.exposeInMainWorld('saarthiDesktop', saarthiDesktopApi);
