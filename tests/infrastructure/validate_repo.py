@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import subprocess
 import sys
 from pathlib import Path
 
@@ -35,11 +36,38 @@ REQUIRED_PATHS = [
 
 SECRET_PATTERNS = [
     re.compile(r"AIza[0-9A-Za-z\-_]{20,}"),
+    re.compile(r"AQ\.[0-9A-Za-z\-_]{20,}"),
     re.compile(r"sk-[0-9A-Za-z]{20,}"),
     re.compile(r"-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----"),
 ]
 
 SKIP_DIRS = {".git", "node_modules", ".venv", "dist", "__pycache__", ".mypy_cache", ".ruff_cache"}
+
+
+def _is_gitignored(rel_path: Path) -> bool:
+    try:
+        res = subprocess.run(
+            ["git", "check-ignore", "-q", str(rel_path)],
+            cwd=REPO_ROOT,
+            check=False,
+            capture_output=True,
+        )
+        return res.returncode == 0
+    except OSError:
+        return False
+
+
+def _is_git_tracked(rel_path: Path) -> bool:
+    try:
+        res = subprocess.run(
+            ["git", "ls-files", "--error-unmatch", str(rel_path)],
+            cwd=REPO_ROOT,
+            check=False,
+            capture_output=True,
+        )
+        return res.returncode == 0
+    except OSError:
+        return False
 
 
 def main() -> int:
@@ -52,8 +80,15 @@ def main() -> int:
     for path in REPO_ROOT.rglob("*"):
         if any(part in SKIP_DIRS for part in path.parts):
             continue
+        rel = path.relative_to(REPO_ROOT)
         if path.is_file() and path.name.startswith(".env") and path.name != ".env.example":
-            errors.append(f"Non-template .env file present in repository: {path.relative_to(REPO_ROOT)}")
+            if _is_git_tracked(rel) or not _is_gitignored(rel):
+                errors.append(f"Non-template .env file is not ignored by Git: {rel}")
+            continue
+        if path.is_file() and path.name == ".env.example":
+            ex_text = path.read_text(encoding="utf-8", errors="ignore")
+            if re.search(r"^\s*GEMINI_API_KEY\s*=\s*\S+", ex_text, re.MULTILINE):
+                errors.append(f"Template file must keep GEMINI_API_KEY empty: {rel}")
         if path.is_file() and path.suffix in {".ts", ".tsx", ".py", ".json", ".yml", ".yaml", ".ps1", ".env", ".example"}:
             try:
                 text = path.read_text(encoding="utf-8", errors="ignore")
@@ -62,7 +97,7 @@ def main() -> int:
                 continue
             for pat in SECRET_PATTERNS:
                 if pat.search(text):
-                    errors.append(f"Potential secret pattern matched in {path.relative_to(REPO_ROOT)}")
+                    errors.append(f"Potential secret pattern matched in {rel}")
 
     preload_lines = [
         line

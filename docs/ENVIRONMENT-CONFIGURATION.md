@@ -23,7 +23,7 @@
 | Variable / Secret | Owner Component | Storage / Lifecycle Rule | Never Allowed In |
 | :--- | :--- | :--- | :--- |
 | `SAARTHI_AUTH_TOKEN` *(legacy alias `JARVIS_AUTH_TOKEN`)* | `COMP-FE-MAIN` + `COMP-BE-API` | Generated dynamically (`256-bit` random hex) in Electron Main memory (`SidecarSupervisor`) per launch; passed via child process env only (never CLI args). | Renderer (`VITE_*`), `window.saarthiDesktop`, `.env` files, logs |
-| `SAARTHI_AI_PROVIDER` / `SAARTHI_GEMINI_MODEL` | `COMP-BE-API` | Selects `"gemini"` (`gemini-3.8-flash` default) or `"mock"` for offline testing. | — |
+| `SAARTHI_AI_PROVIDER` / `SAARTHI_GEMINI_MODEL` | `COMP-BE-API` | Selects `"gemini"` (`gemini-3.5-flash-lite` default) or `"mock"` for offline testing. | — |
 | `GEMINI_API_KEY` | `COMP-BE-API` (`COMP-SEC-VAULT`) | Empty placeholder in `.env.example` only; Phase 4 local dev reads from gitignored `.env` or runtime backend env (never Renderer). | Renderer (`VITE_*`), SQLite, logs, diagnostics exports |
 | `JARVIS_BACKEND_HOST` | `COMP-BE-API` | Strictly `"127.0.0.1"` (`NFR-011`). | `0.0.0.0` (forbidden) |
 | `SAARTHI_BACKEND_PORT` *(or `--port`)* | `COMP-FE-MAIN` + `COMP-BE-API` | Supervised sidecar uses ephemeral OS port `0` (`app.runner`); standalone manual dev defaults to `8765`. | Hardcoded Renderer URLs |

@@ -113,6 +113,11 @@ def test_gemini_exception_mapping_covers_rate_limit_auth_and_timeout() -> None:
     err_401 = genai_errors.APIError(401, {"error": {"message": "API_KEY_INVALID"}})
     assert map_gemini_exception(err_401).code == AIErrorCode.INVALID_CREDENTIALS
 
+    err_400_key = genai_errors.APIError(
+        400, {"error": {"message": "API key not valid. Please pass a valid API key."}}
+    )
+    assert map_gemini_exception(err_400_key).code == AIErrorCode.INVALID_CREDENTIALS
+
     err_429 = genai_errors.APIError(429, {"error": {"message": "Too many requests"}})
     mapped_429 = map_gemini_exception(err_429)
     assert mapped_429.code == AIErrorCode.RATE_LIMITED

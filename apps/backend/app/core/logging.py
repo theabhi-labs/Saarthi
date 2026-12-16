@@ -7,6 +7,7 @@ import re
 
 _SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"AIza[0-9A-Za-z\-_]{12,}"), "[REDACTED_GOOGLE_KEY]"),
+    (re.compile(r"AQ\.[0-9A-Za-z\-_]{12,}"), "[REDACTED_GOOGLE_KEY]"),
     (re.compile(r"(Bearer\s+)[0-9A-Za-z\-_\.=]+", re.IGNORECASE), r"\1[REDACTED_TOKEN]"),
     (re.compile(r"sk-[0-9A-Za-z]{12,}"), "[REDACTED_KEY]"),
 )

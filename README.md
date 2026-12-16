@@ -1,6 +1,6 @@
 # Saarthi — Personal AI Operating Assistant
 
-> **Current Project Stage:** Phase 4 (AI Brain Integration & Secure Gemini Connectivity) — Electron Main supervises the authenticated local FastAPI sidecar (`127.0.0.1:0`), mediating SSE streaming responses from `google-genai` (`gemini-3.8-flash`) or `MockAIProvider` cleanly to the Phase 3 React UI. SQLite conversation persistence, long-term memory, Gemini Live voice audio, and automation tools belong to Phases 5–8.
+> **Current Project Stage:** Phase 4 (AI Brain Integration & Secure Gemini Connectivity) — Electron Main supervises the authenticated local FastAPI sidecar (`127.0.0.1:0`), mediating SSE streaming responses from `google-genai` (`gemini-3.5-flash-lite` default, configurable via `SAARTHI_GEMINI_MODEL`) or `MockAIProvider` cleanly to the Phase 3 React UI. SQLite conversation persistence, long-term memory, Gemini Live voice audio, and automation tools belong to Phases 5–8.
 
 **Saarthi** *(originally codenamed JARVIS in Phase 1–2 planning records)* is a production-oriented Windows 10/11 desktop AI assistant designed for natural English, Hindi, and Hinglish interaction, transparent local-first long-term memory, and user-approved multi-step task execution (`docs/01-PRODUCT-VISION.md`).
 

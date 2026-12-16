@@ -4,7 +4,7 @@
 | :--- | :--- |
 | **Document ID** | `DOC-P4-GEMINI` |
 | **Official Python SDK** | `google-genai` (`3.10.0`, Apache-2.0, pinned in `apps/backend/requirements.lock`) |
-| **Default Text Model** | `gemini-3.8-flash` |
+| **Default Text Model** | `gemini-3.5-flash-lite` (overridable via `SAARTHI_GEMINI_MODEL`) |
 | **Credential Policy (`OQ-01`)** | Developer local `.env` / process environment only; no public UI key entry |
 
 ---
@@ -16,9 +16,10 @@
 - Integrated solely inside `apps/backend/app/ai/gemini/` behind `LLMProvider` (`apps/backend/app/ai/base.py`), keeping all FastAPI routes and Electron components decoupled from Google SDK types.
 - Initialized via `genai.Client(api_key=..., http_options=types.HttpOptions(timeout=timeout_ms))`, where SDK HTTP timeout is supplied in milliseconds and async streaming calls use `await client.aio.models.generate_content_stream(...)`.
 
-### Selected Default Model: `gemini-3.8-flash`
+### Selected Default Model: `gemini-3.5-flash-lite`
 - Configured in `AppSettings.gemini_model` (`apps/backend/app/core/config.py`) and overridable via `SAARTHI_GEMINI_MODEL`.
-- Chosen as Saarthi's balanced text-first Flash tier model (1,048,576 input token window / 65,536 output limit per official Gemini 3.8 model reference), avoiding deprecated `gemini-2.5-flash` / `gemini-2.5-pro` IDs as well as higher-cost reasoning tiers for initial Phase 4 text conversation.
+- Chosen empirically after live API testing against available developer-tier models: `gemini-2.5-flash` returned `404 NOT_FOUND` (unavailable to new users), while `gemini-3.8-flash` experienced upstream `503 UNAVAILABLE` high-demand congestion and `>15s` timeouts. `gemini-3.5-flash-lite` responded consistently (`1.65s` sync; `~3.7–5.4s` full Hindi/Hinglish SSE streaming with usage metadata).
+- `create_gemini_client` enforces Google API's `10,000 ms` minimum deadline floor (`max(10_000, ...)`), and `stream_gemini_response` bounds the total pre-first-token retry window inside `timeout_seconds`.
 
 ---
 
@@ -27,7 +28,7 @@
 | Variable | Default | Purpose |
 | :--- | :--- | :--- |
 | `SAARTHI_AI_PROVIDER` | `gemini` | Selects `"gemini"` (`GeminiAIProvider`) or `"mock"` (`MockAIProvider` for offline dev/testing) |
-| `SAARTHI_GEMINI_MODEL` | `gemini-3.8-flash` | Default Gemini model identifier used unless overridden per valid request |
+| `SAARTHI_GEMINI_MODEL` | `gemini-3.5-flash-lite` | Default Gemini model identifier used unless overridden per valid request |
 | `GEMINI_API_KEY` | `None` | Backend-only Gemini Developer API secret read via `SecretStr` from ignored `.env` or runtime env |
 | `JARVIS_BACKEND_REQUEST_TIMEOUT_SECONDS` | `30.0` | End-to-end generation/stream timeout bound (`1.0`–`120.0` s) |
 | `JARVIS_BACKEND_MAX_RETRIES` | `2` | Pre-first-token transient retry budget (`0`–`5`) for `500`/`502`/`503`/`504`/network reset |

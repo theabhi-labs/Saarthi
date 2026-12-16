@@ -58,7 +58,7 @@ interface ReadyHandshake {
 export function scrubSensitiveOutput(text: string): string {
   return text
     .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
-    .replace(/AIza[0-9A-Za-z\-_]{10,}/g, '[REDACTED_KEY]')
+    .replace(/(AIza|AQ\.)[0-9A-Za-z\-_]{10,}/g, '[REDACTED_KEY]')
     .replace(/(SAARTHI_AUTH_TOKEN|GEMINI_API_KEY)\s*=\s*\S+/gi, '$1=[REDACTED]');
 }
 

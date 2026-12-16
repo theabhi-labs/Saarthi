@@ -237,7 +237,7 @@ export function SettingsView({
               <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5">
                 <dt className="text-[var(--text-muted)]">Configured Model</dt>
                 <dd className="mt-1 font-medium text-[var(--text-primary)]">
-                  {aiStatus?.defaultModel ?? 'gemini-3.8-flash'}
+                  {aiStatus?.defaultModel ?? 'gemini-3.5-flash-lite'}
                 </dd>
               </div>
               <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3.5">

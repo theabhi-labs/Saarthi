@@ -47,7 +47,10 @@ class AppSettings(BaseSettings):
         validation_alias="SAARTHI_AI_PROVIDER",
     )
     gemini_api_key: SecretStr | None = Field(default=None, validation_alias="GEMINI_API_KEY")
-    gemini_model: str = Field(default="gemini-3.8-flash", validation_alias="SAARTHI_GEMINI_MODEL")
+    gemini_model: str = Field(
+        default="gemini-3.5-flash-lite",
+        validation_alias="SAARTHI_GEMINI_MODEL",
+    )
     request_timeout_seconds: float = Field(default=30.0, ge=1.0, le=120.0)
     max_retries: int = Field(default=2, ge=0, le=3)
     max_history_turns: int = Field(default=20, ge=0, le=50)

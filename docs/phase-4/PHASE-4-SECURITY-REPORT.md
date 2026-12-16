@@ -33,8 +33,9 @@
 
 - **IPC Payload Validation (`apps/desktop/src/main/security.ts`):** `validateChatStreamPayload` and `validateRequestId` reject non-object payloads, extra unknown properties, empty/oversized messages (`>16000`), `role: "system"` turns, oversized history (`>40`), and malformed `requestId`s before HTTP forwarding.
 - **Backend Validation:** `ChatCompletionRequest` and `ChatMessageTurn` (`apps/backend/app/ai/schemas.py`) enforce `ConfigDict(extra="forbid")`, regex `request_id`, non-blank bounded prompts, and `'user' | 'assistant'` history turns only.
-- **Secret-Redacting Logging (`apps/backend/app/core/logging.py` & `sidecar.ts`):** `SecretRedactingFilter` / `redact_secrets` and `scrubSensitiveOutput` scrub `Bearer ...`, `AIza...` Google API keys, and env assignments before logs or stderr error surfaces. Conversation prompts and full AI responses are not logged at info level.
-- **Built-Asset Hygiene Check:** `tests/infrastructure/validate_repo.py` scans `apps/desktop/dist/renderer/**/*.{js,html,css}` after `vite build` for leaked `SAARTHI_AUTH_TOKEN`, `GEMINI_API_KEY`, `JARVIS_AUTH_TOKEN`, and secret key regexes (`exit 0`).
+- **Secret-Redacting Logging (`apps/backend/app/core/logging.py` & `sidecar.ts`):** `SecretRedactingFilter` / `redact_secrets` and `scrubSensitiveOutput` scrub `Bearer ...`, `AIza...` / `AQ.` Google API keys, and env assignments before logs or stderr error surfaces. Conversation prompts and full AI responses are not logged at info level.
+- **Built-Asset & Template Hygiene Check (`tests/infrastructure/validate_repo.py`):** Scans `apps/desktop/dist/renderer/**/*.{js,html,css}` after `vite build`, fails if any `.env` file is Git-tracked or unignored, and fails if any `.env.example` template contains non-empty `GEMINI_API_KEY` or secret key patterns (`AIza...`, `AQ.`, `sk-`), while allowing properly gitignored local `.env` files for live Gemini development.
+- **Live Key Hygiene Incident Remediated:** During Phase 4 closure, a user-provided key placed temporarily into `apps/backend/.env.example` was relocated immediately into gitignored `apps/backend/.env`, `apps/backend/.env.example` was restored to `GEMINI_API_KEY=`, and key rotation is advised as standard defense-in-depth.
 
 ---
 

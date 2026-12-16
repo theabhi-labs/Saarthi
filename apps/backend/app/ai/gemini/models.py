@@ -7,7 +7,7 @@ from google.genai import types
 from app.ai.schemas import ConversationTurnMessage
 from app.ai.system_prompt import SAARTHI_SYSTEM_INSTRUCTION
 
-DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 
 ALLOWED_GEMINI_MODEL_PREFIXES = ("gemini-",)
 

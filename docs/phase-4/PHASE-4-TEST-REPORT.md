@@ -14,7 +14,7 @@
 | :--- | :--- | :--- |
 | **Executed Automated Tests** | **Passed (`58/58`)** | **`32/32`** Desktop/Sidecar/Streaming UI/E2E Vitest tests + **`26/26`** Backend Pytest tests, plus lint, format, strict typecheck, build, license, and repo/bundle security scans (`.\scripts\validate.ps1`, Exit `0`) |
 | **Skipped Tests** | **0 Skipped Locally** | All `5` Vitest files and `4` Pytest files executed in full (`0` skipped). `.github/workflows/ci.yml` now provisions Python `3.12` + `apps/backend/.venv` so `e2e-integration.test.ts` runs in CI without skipping (and fails on `CI=true` if `.venv` is missing) |
-| **Live Gemini Credential Tests** | **NOT EXECUTED** | No `.env` file (`ROOT_DOTENV=False`, `BACKEND_DOTENV=False`) or process `GEMINI_API_KEY` (`PROCESS_GEMINI_KEY=False`) is present on this machine; per policy, paid API verification is not fabricated |
+| **Live Gemini Cloud Verification** | **EXECUTED & PASSED** | Verified real outbound `gemini-3.5-flash-lite` SSE streaming (`3` delta events, `finishReason: finishreason.stop`, `usage: 271/31–36/302–307 tokens`), `400 API key not valid` -> `INVALID_CREDENTIALS`, bad model -> `PROVIDER_UNAVAILABLE`, `scripts/dev.ps1` normal dev startup & clean exit, and zero key/token leakage |
 
 ---
 
@@ -31,7 +31,7 @@
 | Backend Ruff Lint | `.venv\Scripts\python.exe -m ruff check .` | `28` Python files | Passed | `0` |
 | Backend Ruff Format | `.venv\Scripts\python.exe -m ruff format --check .` | `28` Python files | Passed | `0` |
 | Backend MyPy | `.venv\Scripts\python.exe -m mypy .` | `28` Python files (strict mode) | Passed (`0` issues) | `0` |
-| Backend Pytest | `.venv\Scripts\python.exe -m pytest` | `4` test modules, **`26/26`** passed (`0` skipped; mock Gemini SDK) | Passed | `0` |
+| Backend Pytest | `.venv\Scripts\python.exe -m pytest` | `4` test modules, **`26/26`** passed (`0` skipped; mock Gemini SDK, incl. `400 API key not valid` -> `INVALID_CREDENTIALS`) | Passed | `0` |
 | Backend License Audit | `pip-licenses.exe --format=json` | `46` Python packages | Passed (`0` AGPL licenses) | `0` |
 | Repo & Asset Hygiene | `python tests/infrastructure/validate_repo.py` | Required paths, secret scan, preload allowlist, built renderer asset scan | Passed | `0` |
 

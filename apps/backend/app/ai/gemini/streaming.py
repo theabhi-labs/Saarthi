@@ -50,7 +50,13 @@ def map_gemini_exception(exc: Exception) -> AIProviderError:
     if isinstance(exc, genai_errors.APIError):
         status_code = getattr(exc, "code", 500)
         raw_msg = str(exc).lower()
-        if status_code in (401, 403):
+        is_key_error = (
+            "api key not valid" in raw_msg
+            or "api_key_invalid" in raw_msg
+            or "invalid api key" in raw_msg
+            or ("api key" in raw_msg and "invalid" in raw_msg)
+        )
+        if status_code in (401, 403) or (status_code == 400 and is_key_error):
             return AIProviderError(
                 code=AIErrorCode.INVALID_CREDENTIALS,
                 safe_message="Configured Gemini API credentials were rejected by the provider.",
@@ -146,6 +152,9 @@ async def stream_gemini_response(
 ) -> AsyncIterator[StreamEvent]:
     """Stream Gemini chunks with bounded pre-first-token retry and cancellation checks."""
     attempt = 0
+    loop = asyncio.get_running_loop()
+    overall_deadline = loop.time() + timeout_seconds
+
     while True:
         if cancel_event is not None and cancel_event.is_set():
             raise AIProviderError(
@@ -159,8 +168,17 @@ async def stream_gemini_response(
         latest_usage: UsageMetadata | None = None
         finish_reason = "stop"
 
+        remaining_seconds = overall_deadline - loop.time()
+        if remaining_seconds <= 0:
+            raise AIProviderError(
+                code=AIErrorCode.NETWORK_TIMEOUT,
+                safe_message="Gemini API request timed out. Please try again.",
+                http_status=504,
+                retryable=True,
+            )
+
         try:
-            async with asyncio.timeout(timeout_seconds):
+            async with asyncio.timeout(remaining_seconds):
                 response_stream = await aio_models.generate_content_stream(
                     model=model,
                     contents=contents,
@@ -216,5 +234,7 @@ async def stream_gemini_response(
                 raise mapped from exc
 
             backoff = (0.5 * (2**attempt)) + random.uniform(0.05, 0.25)
+            if loop.time() + backoff >= overall_deadline:
+                raise mapped from exc
             attempt += 1
             await asyncio.sleep(backoff)
