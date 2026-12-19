@@ -41,7 +41,7 @@ async def test_db_worker_thread_ownership_and_wal_fk_fts5_configuration(tmp_path
         assert status.journal_mode == "wal"
         assert status.foreign_keys_enabled is True
         assert status.fts5_verified is True
-        assert status.schema_version == 2
+        assert status.schema_version == 3
         assert status.owning_thread_id is not None
         assert status.owning_thread_id != caller_tid
 
@@ -205,19 +205,19 @@ async def test_worker_cancellation_and_clean_shutdown(tmp_path: Path) -> None:
 async def test_migrations_fresh_repeated_rollback_and_checksum_validation(tmp_path: Path) -> None:
     worker = DbWorker(data_dir=str(tmp_path))
     first = worker.start()
-    assert first.schema_version == 2
+    assert first.schema_version == 3
     assert worker.migration_summary is not None
-    assert worker.migration_summary.newly_applied == [1, 2]
+    assert worker.migration_summary.newly_applied == [1, 2, 3]
 
     repo = StorageRepository(worker)
     await repo.insert_memory(category="preference", content="Prefer Hinglish replies")
     await repo.insert_memory(category="goal", content="Launch Saarthi desktop MVP cleanly")
     await worker.close()
 
-    # Repeated startup must not re-apply v1/v2 and must keep existing records
+    # Repeated startup must not re-apply v1/v2/v3 and must keep existing records
     worker2 = DbWorker(data_dir=str(tmp_path))
     second = worker2.start()
-    assert second.schema_version == 2
+    assert second.schema_version == 3
     assert worker2.migration_summary is not None
     assert worker2.migration_summary.newly_applied == []
     await worker2.close()
@@ -228,9 +228,9 @@ async def test_migrations_fresh_repeated_rollback_and_checksum_validation(tmp_pa
     conn = sqlite3.connect(str(db_file), isolation_level=None)
     try:
         base_scripts = load_migration_scripts()
-        bad_v3 = MigrationScript(
-            version=3,
-            name="0003_broken.sql",
+        bad_v4 = MigrationScript(
+            version=4,
+            name="0004_broken.sql",
             sql=(
                 "CREATE TABLE temp_migration_probe (id TEXT PRIMARY KEY);\n"
                 "INSERT INTO nonexistent_broken_table VALUES ('boom');\n"
@@ -238,9 +238,9 @@ async def test_migrations_fresh_repeated_rollback_and_checksum_validation(tmp_pa
             checksum_sha256="deadbeef",
         )
         with pytest.raises(StorageMigrationError):
-            run_migrations(conn, backups_dir=backups_dir, scripts=[*base_scripts, bad_v3])
+            run_migrations(conn, backups_dir=backups_dir, scripts=[*base_scripts, bad_v4])
 
-        # v3 must be rolled back (table absent, version still 2, backup made, prior data intact)
+        # v4 must be rolled back (table absent, version still 3, backup made, prior data intact)
         exists = conn.execute(
             "SELECT 1 FROM sqlite_master WHERE type='table' AND name='temp_migration_probe'"
         ).fetchone()
@@ -251,24 +251,24 @@ async def test_migrations_fresh_repeated_rollback_and_checksum_validation(tmp_pa
         assert ("Prefer Hinglish replies",) in existing_rows
         assert ("Launch Saarthi desktop MVP cleanly",) in existing_rows
         max_ver = conn.execute("SELECT MAX(version) FROM schema_migrations").fetchone()[0]
-        assert max_ver == 2
-        assert len(list(backups_dir.glob("saarthi.pre-v0002-*.bak.db"))) == 1
+        assert max_ver == 3
+        assert len(list(backups_dir.glob("saarthi.pre-v0003-*.bak.db"))) == 1
 
-        # Retrying a fixed v3 migration after prior rollback succeeds cleanly
+        # Retrying a fixed v4 migration after prior rollback succeeds cleanly
         import hashlib
 
         fixed_sql = "CREATE TABLE IF NOT EXISTS temp_retry_ok (id TEXT PRIMARY KEY);"
-        good_v3 = MigrationScript(
-            version=3,
-            name="0003_retry_ok.sql",
+        good_v4 = MigrationScript(
+            version=4,
+            name="0004_retry_ok.sql",
             sql=fixed_sql,
             checksum_sha256=hashlib.sha256(fixed_sql.encode("utf-8")).hexdigest(),
         )
         retry_summary = run_migrations(
-            conn, backups_dir=backups_dir, scripts=[*base_scripts, good_v3]
+            conn, backups_dir=backups_dir, scripts=[*base_scripts, good_v4]
         )
-        assert retry_summary.current_version == 3
-        assert retry_summary.newly_applied == [3]
+        assert retry_summary.current_version == 4
+        assert retry_summary.newly_applied == [4]
         assert (
             conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='temp_retry_ok'"

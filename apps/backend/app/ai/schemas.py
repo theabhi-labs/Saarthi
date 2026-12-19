@@ -106,3 +106,27 @@ class AIProviderStatus(BaseModel):
     default_model: str
     status: Literal["ready", "missing_credentials", "misconfigured", "mock_mode"]
     message: str
+
+
+class MemoryExtractionPromptInput(BaseModel):
+    """Bounded turn payload passed to AIProvider for structured memory extraction."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    turn_id: str = Field(min_length=4, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    user_message: str = Field(min_length=1, max_length=4000)
+    assistant_reply: str = Field(default="", max_length=2000)
+    language_mode: Literal["auto", "en", "hi", "hinglish"] = "auto"
+
+    @field_validator("user_message")
+    @classmethod
+    def _clean_user_message(cls, value: str) -> str:
+        trimmed = value.strip()
+        if not trimmed:
+            raise ValueError("user_message cannot be blank.")
+        return trimmed[:4000]
+
+    @field_validator("assistant_reply")
+    @classmethod
+    def _clean_assistant_reply(cls, value: str) -> str:
+        return value.strip()[:2000]

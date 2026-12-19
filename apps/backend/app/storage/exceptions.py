@@ -29,3 +29,7 @@ class SecretStorageRejectedError(StorageError):
 
 class StorageAccessDeniedError(StorageError):
     """Raised when database operations are denied (e.g., trusted Incognito session)."""
+
+
+class ApprovalAlreadyUsedStorageError(StorageError):
+    """Raised atomically when a single-use approval token ID was already consumed."""

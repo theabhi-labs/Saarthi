@@ -10,6 +10,7 @@ from app.ai.schemas import (
     AIProviderStatus,
     ChatGenerationRequest,
     ChatGenerationResponse,
+    MemoryExtractionPromptInput,
     StreamEvent,
 )
 
@@ -41,3 +42,14 @@ class AIProvider(ABC):
         cancel_event: asyncio.Event | None = None,
     ) -> AsyncIterator[StreamEvent]:
         """Yield incremental text deltas followed by a complete or error event."""
+
+    @abstractmethod
+    async def extract_memories(
+        self,
+        request: MemoryExtractionPromptInput,
+        cancel_event: asyncio.Event | None = None,
+    ) -> str:
+        """
+        Analyze a completed conversation turn as untrusted data and return a raw JSON
+        string matching the backend's structured memory-candidate schema.
+        """

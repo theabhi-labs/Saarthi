@@ -56,3 +56,12 @@ class MemoryAuthorizationError(MemoryServiceError):
             message=message,
             http_status=403,
         )
+
+
+class MemoryConflictError(MemoryServiceError):
+    def __init__(self, message: str, *, code: str = "PROPOSAL_CONFLICT") -> None:
+        super().__init__(
+            code=code,
+            message=message,
+            http_status=409,
+        )

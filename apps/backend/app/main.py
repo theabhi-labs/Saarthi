@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import secrets
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 
@@ -18,6 +19,7 @@ from app.api.voice import router as voice_router
 from app.core.config import AppSettings, get_settings
 from app.core.logging import configure_logging
 from app.core.security import verify_bearer_auth, verify_loopback_host
+from app.memory.extractor import MemoryExtractionOrchestrator
 from app.memory.service import MemoryService
 from app.storage.db_worker import DbWorker
 from app.storage.incognito import IncognitoSessionRegistry
@@ -50,6 +52,7 @@ def create_app(
     tts_override: TTSProvider | None = None,
     db_worker_override: DbWorker | None = None,
     auth_token_override: str | None = None,
+    approval_secret_override: str | None = None,
     allow_testserver_host: bool = False,
 ) -> FastAPI:
     """Create the configured FastAPI sidecar application."""
@@ -68,16 +71,35 @@ def create_app(
         if auth_token_override is not None
         else resolved_settings.resolved_auth_token()
     )
+    resolved_approval_secret = (
+        approval_secret_override
+        if approval_secret_override is not None
+        else resolved_settings.resolved_approval_secret() or secrets.token_hex(32)
+    )
     db_status = db_worker.start()
     incognito_registry = IncognitoSessionRegistry(expected_auth_token=resolved_auth_token)
     storage_repo = StorageRepository(db_worker, incognito_registry=incognito_registry)
-    memory_service = MemoryService(storage_repo)
+    memory_service = MemoryService(
+        storage_repo,
+        approval_secret=resolved_approval_secret,
+        max_approval_ttl_seconds=resolved_settings.memory_approval_ttl_seconds,
+    )
+    resolved_ai_provider = (
+        provider_override
+        if provider_override is not None
+        else create_ai_provider(resolved_settings)
+    )
+    memory_extractor = MemoryExtractionOrchestrator(
+        provider=resolved_ai_provider,
+        memory_service=memory_service,
+    )
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
         try:
             yield
         finally:
+            await memory_extractor.shutdown()
             await db_worker.close()
 
     application = FastAPI(
@@ -93,6 +115,8 @@ def create_app(
     application.state.db_worker = db_worker
     application.state.storage_repo = storage_repo
     application.state.memory_service = memory_service
+    application.state.memory_extractor = memory_extractor
+    application.state.approval_secret = resolved_approval_secret
     application.state.incognito_registry = incognito_registry
     application.state.auth_token = (
         auth_token_override
@@ -100,11 +124,7 @@ def create_app(
         else resolved_settings.resolved_auth_token()
     )
     application.state.allow_testserver_host = allow_testserver_host
-    application.state.ai_provider = (
-        provider_override
-        if provider_override is not None
-        else create_ai_provider(resolved_settings)
-    )
+    application.state.ai_provider = resolved_ai_provider
     application.state.stt_provider = (
         stt_override if stt_override is not None else create_stt_provider(resolved_settings)
     )
@@ -148,6 +168,11 @@ def create_app(
             cancel_event.set()
         incog_reg: IncognitoSessionRegistry = http_request.app.state.incognito_registry
         incog_reg.clear_all()
+        extractor: MemoryExtractionOrchestrator | None = getattr(
+            http_request.app.state, "memory_extractor", None
+        )
+        if extractor is not None:
+            await extractor.shutdown()
         worker: DbWorker = http_request.app.state.db_worker
         await worker.close()
         handler: Callable[[], None] | None = getattr(

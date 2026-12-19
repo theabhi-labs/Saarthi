@@ -37,9 +37,18 @@ class AppSettings(BaseSettings):
     port: int = Field(default=8765, ge=0, le=65535)
     log_level: Literal["debug", "info", "warning", "error"] = "info"
 
-    # Session auth token injected in memory by Electron Main (SAARTHI_AUTH_TOKEN)
+    # Session auth token & Main approval capability key injected in memory by Electron Main
     auth_token: SecretStr | None = Field(default=None, validation_alias="SAARTHI_AUTH_TOKEN")
     legacy_auth_token: SecretStr | None = Field(default=None, validation_alias="JARVIS_AUTH_TOKEN")
+    approval_secret: SecretStr | None = Field(
+        default=None, validation_alias="SAARTHI_APPROVAL_SECRET"
+    )
+    memory_approval_ttl_seconds: int = Field(
+        default=60,
+        ge=1,
+        le=600,
+        validation_alias="SAARTHI_MEMORY_APPROVAL_TTL_SECONDS",
+    )
 
     # AI Provider configuration (OQ-01 kept abstract; dev key via ignored .env or runtime env)
     ai_provider: Literal["gemini", "mock"] = Field(
@@ -90,6 +99,13 @@ class AppSettings(BaseSettings):
         if self.gemini_api_key is None:
             return None
         value = self.gemini_api_key.get_secret_value().strip()
+        return value if value else None
+
+    def resolved_approval_secret(self) -> str | None:
+        """Return Main-injected one-time memory approval HMAC secret if configured."""
+        if self.approval_secret is None:
+            return None
+        value = self.approval_secret.get_secret_value().strip()
         return value if value else None
 
 

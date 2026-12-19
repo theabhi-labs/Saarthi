@@ -9,7 +9,15 @@ from typing import Annotated
 from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Request, status
 
 from app.core.security import verify_bearer_auth, verify_loopback_host
-from app.memory.exceptions import MemoryServiceError
+from app.memory.exceptions import MemoryNotFoundError, MemoryServiceError
+from app.memory.extractor import (
+    ExtractionRunResponse,
+    ExtractionTriggerRequest,
+    MemoryExtractionOrchestrator,
+    MemoryProposal,
+    PendingProposalListResponse,
+    ProposalApprovalRequest,
+)
 from app.memory.normalizer import normalize_category_name
 from app.memory.schemas import (
     MemoryCreateRequest,
@@ -37,6 +45,10 @@ router = APIRouter(
 
 def _get_memory_service(request: Request) -> MemoryService:
     return request.app.state.memory_service  # type: ignore[no-any-return]
+
+
+def _get_memory_extractor(request: Request) -> MemoryExtractionOrchestrator:
+    return request.app.state.memory_extractor  # type: ignore[no-any-return]
 
 
 def _ensure_accepting(request: Request) -> None:
@@ -91,22 +103,22 @@ def _map_exception(exc: Exception) -> HTTPException:
 async def create_memory(
     payload: MemoryCreateRequest,
     http_request: Request,
-    x_saarthi_memory_action: str | None = Header(default=None),
+    x_saarthi_approval_token: str | None = Header(default=None),
     x_saarthi_session_id: str | None = Header(default=None),
     x_saarthi_incognito: str | None = Header(default=None),
 ) -> MemoryResponse:
-    """Create a permanent memory item with strict authorization, validation, and secret checks."""
+    """Create a permanent memory item with strict one-time Main approval and secret checks."""
     _ensure_accepting(http_request)
     svc = _get_memory_service(http_request)
     sid, claimed_incog = _parse_incognito_headers(x_saarthi_session_id, x_saarthi_incognito)
     try:
         created = await svc.create_memory(
             payload,
-            main_action_header=x_saarthi_memory_action,
+            approval_token=x_saarthi_approval_token,
             session_id=sid,
             claimed_incognito=claimed_incog,
         )
-        # Never log raw memory content
+        # Never log raw memory content or rejected inputs
         logger.info("Memory created id=%s category=%s", created.id, created.category)
         return created
     except (MemoryServiceError, StorageError) as exc:
@@ -175,6 +187,126 @@ async def search_memories(
         raise _map_exception(exc) from exc
 
 
+@router.post("/extract", response_model=ExtractionRunResponse)
+async def trigger_memory_extraction(
+    payload: ExtractionTriggerRequest,
+    http_request: Request,
+    x_saarthi_session_id: str | None = Header(default=None),
+    x_saarthi_incognito: str | None = Header(default=None),
+) -> ExtractionRunResponse:
+    """Evaluate a completed turn via structured Gemini extraction without saving proposals."""
+    _ensure_accepting(http_request)
+    extractor = _get_memory_extractor(http_request)
+    sid, claimed_incog = _parse_incognito_headers(x_saarthi_session_id, x_saarthi_incognito)
+    try:
+        res = await extractor.extract_from_completed_turn(
+            payload,
+            session_id=sid,
+            claimed_incognito=claimed_incog,
+        )
+        logger.info(
+            "Memory extraction run status=%s proposals=%d auto_saved=%d filtered=%d",
+            res.status,
+            len(res.proposals),
+            len(res.auto_saved_memories),
+            res.filtered_count,
+        )
+        return res
+    except (MemoryServiceError, StorageError) as exc:
+        raise _map_exception(exc) from exc
+
+
+@router.get("/proposals", response_model=PendingProposalListResponse)
+async def list_pending_proposals(
+    http_request: Request,
+    x_saarthi_session_id: str | None = Header(default=None),
+    x_saarthi_incognito: str | None = Header(default=None),
+) -> PendingProposalListResponse:
+    """List pending volatile RAM memory proposals awaiting user confirmation."""
+    _ensure_accepting(http_request)
+    extractor = _get_memory_extractor(http_request)
+    sid, claimed_incog = _parse_incognito_headers(x_saarthi_session_id, x_saarthi_incognito)
+    try:
+        return extractor.list_proposals(session_id=sid, claimed_incognito=claimed_incog)
+    except (MemoryServiceError, StorageError) as exc:
+        raise _map_exception(exc) from exc
+
+
+@router.get("/proposals/{proposal_id}", response_model=MemoryProposal)
+async def get_pending_proposal(
+    http_request: Request,
+    proposal_id: str = Path(..., min_length=4, max_length=64),
+    x_saarthi_session_id: str | None = Header(default=None),
+    x_saarthi_incognito: str | None = Header(default=None),
+) -> MemoryProposal:
+    """Fetch a single pending proposal strictly owned by the caller session."""
+    _ensure_accepting(http_request)
+    validated_id = _validate_memory_id(proposal_id)
+    extractor = _get_memory_extractor(http_request)
+    sid, claimed_incog = _parse_incognito_headers(x_saarthi_session_id, x_saarthi_incognito)
+    try:
+        return extractor.get_proposal(
+            validated_id,
+            session_id=sid,
+            claimed_incognito=claimed_incog,
+        )
+    except (MemoryServiceError, StorageError) as exc:
+        raise _map_exception(exc) from exc
+
+
+@router.post("/proposals/{proposal_id}/approve", response_model=MemoryResponse)
+async def approve_pending_proposal(
+    payload: ProposalApprovalRequest,
+    http_request: Request,
+    proposal_id: str = Path(..., min_length=4, max_length=64),
+    x_saarthi_approval_token: str | None = Header(default=None),
+    x_saarthi_session_id: str | None = Header(default=None),
+    x_saarthi_incognito: str | None = Header(default=None),
+) -> MemoryResponse:
+    """Approve and persist a pending volatile proposal via Main's one-time approval token."""
+    _ensure_accepting(http_request)
+    validated_id = _validate_memory_id(proposal_id)
+    extractor = _get_memory_extractor(http_request)
+    sid, claimed_incog = _parse_incognito_headers(x_saarthi_session_id, x_saarthi_incognito)
+    try:
+        saved = await extractor.approve_proposal(
+            validated_id,
+            payload,
+            approval_token=x_saarthi_approval_token,
+            session_id=sid,
+            claimed_incognito=claimed_incog,
+        )
+        logger.info("Proposal approved id=%s -> memory=%s", validated_id, saved.id)
+        return saved
+    except (MemoryServiceError, StorageError) as exc:
+        raise _map_exception(exc) from exc
+
+
+@router.delete("/proposals/{proposal_id}", response_model=MemoryDeleteResponse)
+async def dismiss_pending_proposal(
+    http_request: Request,
+    proposal_id: str = Path(..., min_length=4, max_length=64),
+    x_saarthi_session_id: str | None = Header(default=None),
+    x_saarthi_incognito: str | None = Header(default=None),
+) -> MemoryDeleteResponse:
+    """Dismiss a pending volatile proposal from RAM without persisting."""
+    _ensure_accepting(http_request)
+    validated_id = _validate_memory_id(proposal_id)
+    extractor = _get_memory_extractor(http_request)
+    sid, claimed_incog = _parse_incognito_headers(x_saarthi_session_id, x_saarthi_incognito)
+    try:
+        dismissed = extractor.dismiss_proposal(
+            validated_id,
+            session_id=sid,
+            claimed_incognito=claimed_incog,
+        )
+        if not dismissed:
+            raise MemoryNotFoundError(validated_id)
+        return MemoryDeleteResponse(id=validated_id, deleted=True)
+    except (MemoryServiceError, StorageError) as exc:
+        raise _map_exception(exc) from exc
+
+
 @router.get("/{memory_id}", response_model=MemoryResponse)
 async def get_memory(
     http_request: Request,
@@ -202,10 +334,11 @@ async def update_memory(
     payload: MemoryUpdateRequest,
     http_request: Request,
     memory_id: str = Path(..., min_length=4, max_length=64),
+    x_saarthi_approval_token: str | None = Header(default=None),
     x_saarthi_session_id: str | None = Header(default=None),
     x_saarthi_incognito: str | None = Header(default=None),
 ) -> MemoryResponse:
-    """Update mutable fields on a memory item while preserving provenance."""
+    """Update mutable fields on a memory item with one-time Main approval & preserved provenance."""
     _ensure_accepting(http_request)
     validated_id = _validate_memory_id(memory_id)
     svc = _get_memory_service(http_request)
@@ -214,6 +347,7 @@ async def update_memory(
         updated = await svc.update_memory(
             validated_id,
             payload,
+            approval_token=x_saarthi_approval_token,
             session_id=sid,
             claimed_incognito=claimed_incog,
         )
@@ -227,10 +361,11 @@ async def update_memory(
 async def delete_memory(
     http_request: Request,
     memory_id: str = Path(..., min_length=4, max_length=64),
+    x_saarthi_approval_token: str | None = Header(default=None),
     x_saarthi_session_id: str | None = Header(default=None),
     x_saarthi_incognito: str | None = Header(default=None),
 ) -> MemoryDeleteResponse:
-    """Permanently hard-delete one memory item and synchronize FTS5."""
+    """Permanently hard-delete one memory item with one-time Main approval and FTS5 sync."""
     _ensure_accepting(http_request)
     validated_id = _validate_memory_id(memory_id)
     svc = _get_memory_service(http_request)
@@ -238,6 +373,7 @@ async def delete_memory(
     try:
         res = await svc.delete_memory(
             validated_id,
+            approval_token=x_saarthi_approval_token,
             session_id=sid,
             claimed_incognito=claimed_incog,
         )

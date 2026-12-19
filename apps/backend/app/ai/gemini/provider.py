@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncIterator
-from typing import cast
+from typing import Protocol, cast
 
 from google import genai
+from google.genai import types
 
 from app.ai.base import AIProvider
 from app.ai.context_policy import build_bounded_context
@@ -14,20 +15,33 @@ from app.ai.exceptions import AIErrorCode, AIProviderError
 from app.ai.gemini.client import create_gemini_client
 from app.ai.gemini.models import (
     DEFAULT_GEMINI_MODEL,
+    build_extraction_config,
+    build_extraction_contents,
     build_generate_config,
     resolve_gemini_model,
     to_gemini_contents,
 )
-from app.ai.gemini.streaming import AsyncModelsClient, stream_gemini_response
+from app.ai.gemini.streaming import AsyncModelsClient, map_gemini_exception, stream_gemini_response
 from app.ai.schemas import (
     AIProviderStatus,
     ChatGenerationRequest,
     ChatGenerationResponse,
+    MemoryExtractionPromptInput,
     StreamCompleteEvent,
     StreamDeltaEvent,
     StreamEvent,
     UsageMetadata,
 )
+
+
+class _AsyncExtractionModelsClient(Protocol):
+    async def generate_content(
+        self,
+        *,
+        model: str,
+        contents: list[types.Content],
+        config: types.GenerateContentConfig,
+    ) -> types.GenerateContentResponse: ...
 
 
 class GeminiProvider(AIProvider):
@@ -164,3 +178,60 @@ class GeminiProvider(AIProvider):
             cancel_event=cancel_event,
         ):
             yield event
+
+    async def extract_memories(
+        self,
+        request: MemoryExtractionPromptInput,
+        cancel_event: asyncio.Event | None = None,
+    ) -> str:
+        """
+        Invoke configured Gemini model with strict JSON schema & bounded retry
+        (only transient timeout/503 errors retry once; auth/quota/invalid never retry).
+        """
+        if cancel_event is not None and cancel_event.is_set():
+            raise AIProviderError(
+                code=AIErrorCode.REQUEST_CANCELLED,
+                safe_message="Memory extraction cancelled.",
+                http_status=499,
+                retryable=False,
+            )
+
+        client = self._ensure_client()
+        resolved_model = resolve_gemini_model(None, self._default_model)
+        contents = build_extraction_contents(request)
+        config = build_extraction_config()
+        aio_models = cast(_AsyncExtractionModelsClient, client.aio.models)
+        timeout = min(max(self._timeout_seconds, 2.0), 10.0)
+        attempts_allowed = 2 if self._max_retries >= 1 else 1
+
+        for attempt in range(attempts_allowed):
+            if cancel_event is not None and cancel_event.is_set():
+                raise AIProviderError(
+                    code=AIErrorCode.REQUEST_CANCELLED,
+                    safe_message="Memory extraction cancelled.",
+                    http_status=499,
+                    retryable=False,
+                )
+            try:
+                response = await asyncio.wait_for(
+                    aio_models.generate_content(
+                        model=resolved_model,
+                        contents=contents,
+                        config=config,
+                    ),
+                    timeout=timeout,
+                )
+                return str(getattr(response, "text", None) or '{"candidates":[]}')
+            except Exception as exc:
+                mapped = map_gemini_exception(exc)
+                transient = mapped.code in (
+                    AIErrorCode.NETWORK_TIMEOUT,
+                    AIErrorCode.PROVIDER_UNAVAILABLE,
+                    AIErrorCode.NETWORK_INTERRUPTED,
+                )
+                if transient and attempt + 1 < attempts_allowed:
+                    await asyncio.sleep(0.2 * (attempt + 1))
+                    continue
+                raise mapped from exc
+
+        return '{"candidates":[]}'

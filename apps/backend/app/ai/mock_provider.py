@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+import json
+import re
+from collections.abc import AsyncIterator, Callable
 
 from app.ai.base import AIProvider
 from app.ai.context_policy import build_bounded_context
@@ -12,6 +14,7 @@ from app.ai.schemas import (
     AIProviderStatus,
     ChatGenerationRequest,
     ChatGenerationResponse,
+    MemoryExtractionPromptInput,
     StreamCompleteEvent,
     StreamDeltaEvent,
     StreamEvent,
@@ -30,12 +33,14 @@ class MockAIProvider(AIProvider):
         max_history_turns: int = 20,
         max_context_chars: int = 48000,
         max_message_chars: int = 16000,
+        extraction_override: Callable[[MemoryExtractionPromptInput], str] | None = None,
     ) -> None:
         self._default_model = default_model
         self._chunk_delay = chunk_delay_seconds
         self._max_history_turns = max_history_turns
         self._max_context_chars = max_context_chars
         self._max_message_chars = max_message_chars
+        self._extraction_override = extraction_override
 
     @property
     def provider_id(self) -> str:
@@ -143,3 +148,102 @@ class MockAIProvider(AIProvider):
             ),
             finish_reason="stop",
         )
+
+    def set_extraction_override(
+        self,
+        override: Callable[[MemoryExtractionPromptInput], str] | None,
+    ) -> None:
+        """Test hook allowing deterministic injection of valid/malformed/failing responses."""
+        self._extraction_override = override
+
+    async def extract_memories(
+        self,
+        request: MemoryExtractionPromptInput,
+        cancel_event: asyncio.Event | None = None,
+    ) -> str:
+        """Deterministic rule-based offline memory candidate extractor for CI & tests."""
+        if cancel_event is not None and cancel_event.is_set():
+            raise AIProviderError(
+                code=AIErrorCode.REQUEST_CANCELLED,
+                safe_message="Memory extraction cancelled.",
+                http_status=499,
+                retryable=False,
+            )
+
+        if self._extraction_override is not None:
+            return self._extraction_override(request)
+
+        text = request.user_message.strip()
+        lower = text.lower()
+        candidates: list[dict[str, object]] = []
+
+        rule_specs: tuple[tuple[str, re.Pattern[str], str, list[str]], ...] = (
+            (
+                "preference",
+                re.compile(
+                    r"\b(?:i\s+prefer|always\s+reply|mujhe\s+.*\s+pasand|prefer\s+short)\b",
+                    re.IGNORECASE,
+                ),
+                "User stated a persistent communication or workflow preference.",
+                ["preference"],
+            ),
+            (
+                "personal_context",
+                re.compile(r"\b(?:i\s+live\s+in|my\s+name\s+is|mera\s+naam)\b", re.IGNORECASE),
+                "User shared personal background context.",
+                ["personal"],
+            ),
+            (
+                "project_context",
+                re.compile(
+                    r"\b(?:building\s+saarthi|working\s+on\s+project|mera\s+project)\b",
+                    re.IGNORECASE,
+                ),
+                "User described an active engineering project.",
+                ["project"],
+            ),
+            (
+                "goal",
+                re.compile(r"\b(?:my\s+goal\s+is|i\s+want\s+to\s+ship|lakshya)\b", re.IGNORECASE),
+                "User expressed a medium- or long-term goal.",
+                ["goal"],
+            ),
+            (
+                "workflow",
+                re.compile(
+                    r"\b(?:my\s+workflow|every\s+morning\s+i|always\s+run)\b", re.IGNORECASE
+                ),
+                "User shared a recurring workflow habit.",
+                ["workflow"],
+            ),
+            (
+                "alias",
+                re.compile(r"\b(?:call\s+my\s+.*\s+alias|shortcut\s+for)\b", re.IGNORECASE),
+                "User defined a custom alias or shortcut.",
+                ["alias"],
+            ),
+            (
+                "fact",
+                re.compile(
+                    r"\b(?:my\s+laptop\s+has|i\s+use\s+windows|remember\s+that)\b", re.IGNORECASE
+                ),
+                "User shared a factual reference detail.",
+                ["fact"],
+            ),
+        )
+
+        for cat, pat, reason, ents in rule_specs:
+            if pat.search(lower):
+                candidates.append(
+                    {
+                        "category": cat,
+                        "content": text[:300],
+                        "confidence": 0.9,
+                        "reason": reason,
+                        "entities": ents,
+                    }
+                )
+                if len(candidates) >= 3:
+                    break
+
+        return json.dumps({"candidates": candidates})

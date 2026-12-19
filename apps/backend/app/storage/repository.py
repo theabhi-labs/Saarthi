@@ -5,14 +5,67 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import TypeVar
 
 from app.storage.db_worker import DbWorker
+from app.storage.exceptions import ApprovalAlreadyUsedStorageError, StorageError
 from app.storage.fts_safety import build_safe_fts5_match_query
 from app.storage.incognito import IncognitoSessionRegistry, TrustedSessionContext
 from app.storage.secret_guard import assert_no_secrets
+
+_T = TypeVar("_T")
+
+
+@dataclass(frozen=True)
+class ApprovalConsumeRecord:
+    """Single-use approval payload persisted inside the same transaction as memory mutations."""
+
+    token_id: str
+    operation: str
+    memory_id: str | None
+    payload_hash: str
+    session_id: str
+    expires_at_iso: str
+
+
+class _NothingModifiedRollback(Exception):
+    """Internal control-flow exception ensuring clean TX rollback on 404 targets."""
+
+
+def _consume_approval_in_tx(conn: sqlite3.Connection, approval: ApprovalConsumeRecord) -> None:
+    """Consume single-use approval inside an active BEGIN IMMEDIATE transaction."""
+    now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+    conn.execute(
+        "DELETE FROM consumed_memory_approvals WHERE julianday(expires_at) < julianday(?)",
+        (now_iso,),
+    )
+    try:
+        conn.execute(
+            """
+            INSERT INTO consumed_memory_approvals (
+                token_id, operation, memory_id, payload_hash, session_id,
+                expires_at, consumed_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                approval.token_id,
+                approval.operation,
+                approval.memory_id,
+                approval.payload_hash,
+                approval.session_id,
+                approval.expires_at_iso,
+                now_iso,
+            ),
+        )
+    except sqlite3.IntegrityError as exc:
+        raise ApprovalAlreadyUsedStorageError(
+            "One-time memory approval token has already been used."
+        ) from exc
 
 
 @dataclass(frozen=True)
@@ -123,6 +176,15 @@ class StorageRepository:
             session_id=session_id,
             claimed_incognito=claimed_incognito,
         )
+
+    async def _execute_mutation_tx(self, fn: Callable[[sqlite3.Connection], _T]) -> _T:
+        """Execute a write transaction and convert raw SQLite driver errors into StorageError."""
+        try:
+            return await self._worker.execute_tx(fn)
+        except StorageError:
+            raise
+        except sqlite3.Error as exc:
+            raise StorageError("Database persistence failed; transaction rolled back.") from exc
 
     async def create_conversation(
         self,
@@ -272,24 +334,83 @@ class StorageRepository:
 
         return await self._worker.execute(_op)
 
-    async def find_duplicate_memory(self, *, category: str, content: str) -> MemoryRecord | None:
-        normalized_target = " ".join(content.lower().split())
+    async def message_exists(self, message_id: str, *, conversation_id: str | None = None) -> bool:
+        def _op(conn: sqlite3.Connection) -> bool:
+            if conversation_id is not None:
+                row = conn.execute(
+                    "SELECT 1 FROM messages WHERE id = ? AND conversation_id = ?",
+                    (message_id, conversation_id),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT 1 FROM messages WHERE id = ?",
+                    (message_id,),
+                ).fetchone()
+            return row is not None
 
+        return await self._worker.execute(_op)
+
+    async def consume_memory_approval(
+        self,
+        *,
+        token_id: str,
+        operation: str,
+        memory_id: str | None,
+        payload_hash: str,
+        session_id: str,
+        expires_at_iso: str,
+    ) -> bool:
+        """
+        Atomically consume a one-time approval token inside a single-writer BEGIN IMMEDIATE
+        transaction. Returns False if token_id was already consumed.
+        """
+        record = ApprovalConsumeRecord(
+            token_id=token_id,
+            operation=operation,
+            memory_id=memory_id,
+            payload_hash=payload_hash,
+            session_id=session_id,
+            expires_at_iso=expires_at_iso,
+        )
+
+        def _op(conn: sqlite3.Connection) -> bool:
+            try:
+                _consume_approval_in_tx(conn, record)
+                return True
+            except ApprovalAlreadyUsedStorageError:
+                return False
+
+        return await self._worker.execute_tx(_op)
+
+    @staticmethod
+    def find_duplicate_memory_in_conn(
+        conn: sqlite3.Connection,
+        *,
+        category: str,
+        content: str,
+    ) -> MemoryRecord | None:
+        normalized_target = " ".join(content.lower().split())
+        now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        rows = conn.execute(
+            f"""
+            SELECT {_MEMORY_SELECT_COLUMNS}
+            FROM memory_items
+            WHERE category = ?
+              AND status = 'active'
+              AND (expires_at IS NULL OR julianday(expires_at) > julianday(?))
+            ORDER BY updated_at DESC
+            LIMIT 200
+            """,
+            (category, now_iso),
+        ).fetchall()
+        for r in rows:
+            if " ".join(str(r[2]).lower().split()) == normalized_target:
+                return _row_to_memory(r)
+        return None
+
+    async def find_duplicate_memory(self, *, category: str, content: str) -> MemoryRecord | None:
         def _op(conn: sqlite3.Connection) -> MemoryRecord | None:
-            rows = conn.execute(
-                f"""
-                SELECT {_MEMORY_SELECT_COLUMNS}
-                FROM memory_items
-                WHERE category = ? AND status = 'active'
-                ORDER BY updated_at DESC
-                LIMIT 200
-                """,
-                (category,),
-            ).fetchall()
-            for r in rows:
-                if " ".join(str(r[2]).lower().split()) == normalized_target:
-                    return _row_to_memory(r)
-            return None
+            return self.find_duplicate_memory_in_conn(conn, category=category, content=content)
 
         return await self._worker.execute(_op)
 
@@ -310,6 +431,8 @@ class StorageRepository:
         memory_id: str | None = None,
         trusted_context: TrustedSessionContext | None = None,
         claimed_incognito: bool = False,
+        approval: ApprovalConsumeRecord | None = None,
+        in_tx_guard: Callable[[sqlite3.Connection], None] | None = None,
     ) -> MemoryRecord:
         self._guard_session(
             trusted_context=trusted_context,
@@ -322,6 +445,10 @@ class StorageRepository:
         now = datetime.now(UTC).isoformat()
 
         def _op(conn: sqlite3.Connection) -> MemoryRecord:
+            if approval is not None:
+                _consume_approval_in_tx(conn, approval)
+            if in_tx_guard is not None:
+                in_tx_guard(conn)
             conn.execute(
                 """
                 INSERT INTO memory_items (
@@ -372,7 +499,7 @@ class StorageRepository:
                 last_recalled_at=None,
             )
 
-        return await self._worker.execute_tx(_op)
+        return await self._execute_mutation_tx(_op)
 
     async def list_memories(
         self,
@@ -385,9 +512,9 @@ class StorageRepository:
         claimed_incognito: bool = False,
     ) -> tuple[list[MemoryRecord], int]:
         self._guard_session(trusted_context=trusted_context, claimed_incognito=claimed_incognito)
-        now_iso = datetime.now(UTC).isoformat()
+        now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
-        clauses: list[str] = ["(expires_at IS NULL OR expires_at > ?)"]
+        clauses: list[str] = ["(expires_at IS NULL OR julianday(expires_at) > julianday(?))"]
         params: list[object] = [now_iso]
         if category is not None:
             clauses.append("category = ?")
@@ -440,38 +567,59 @@ class StorageRepository:
         keywords_normalized: str | None = None,
         entities: list[str] | None = None,
         is_pinned: bool | None = None,
+        sensitivity: str | None = None,
         status: str | None = None,
         expires_at: str | None = None,
         update_expires_at: bool = False,
         trusted_context: TrustedSessionContext | None = None,
         claimed_incognito: bool = False,
+        approval: ApprovalConsumeRecord | None = None,
+        resolve_in_tx: Callable[[sqlite3.Connection, MemoryRecord], tuple[str, str]] | None = None,
+        exclude_expired: bool = False,
     ) -> MemoryRecord | None:
         """
-        Update strictly permitted mutable fields, refresh updated_at, and preserve immutable
-        provenance (id, source_conversation_id, source_message_id, approval_source, created_at).
+        Update strictly permitted mutable fields in one atomic transaction (including
+        optional one-time approval consumption), preserving immutable provenance.
         """
         self._guard_session(trusted_context=trusted_context, claimed_incognito=claimed_incognito)
         assert_no_secrets(content, keywords_normalized)
         now = datetime.now(UTC).isoformat()
+        now_cmp = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
-        def _op(conn: sqlite3.Connection) -> MemoryRecord | None:
-            existing_row = conn.execute(
-                f"SELECT {_MEMORY_SELECT_COLUMNS} FROM memory_items WHERE id = ?",
-                (memory_id,),
-            ).fetchone()
+        def _op(conn: sqlite3.Connection) -> MemoryRecord:
+            if approval is not None:
+                _consume_approval_in_tx(conn, approval)
+
+            if exclude_expired:
+                existing_row = conn.execute(
+                    f"""
+                    SELECT {_MEMORY_SELECT_COLUMNS}
+                    FROM memory_items
+                    WHERE id = ? AND (expires_at IS NULL OR julianday(expires_at) > julianday(?))
+                    """,
+                    (memory_id, now_cmp),
+                ).fetchone()
+            else:
+                existing_row = conn.execute(
+                    f"SELECT {_MEMORY_SELECT_COLUMNS} FROM memory_items WHERE id = ?",
+                    (memory_id,),
+                ).fetchone()
+
             if not existing_row:
-                return None
+                raise _NothingModifiedRollback()
 
             existing = _row_to_memory(existing_row)
+            resolved_kw = keywords_normalized
+            resolved_sens = sensitivity
+            if resolve_in_tx is not None:
+                resolved_kw, resolved_sens = resolve_in_tx(conn, existing)
+
             next_category = category if category is not None else existing.category
             next_content = content if content is not None else existing.content
-            next_kw = (
-                keywords_normalized
-                if keywords_normalized is not None
-                else existing.keywords_normalized
-            )
+            next_kw = resolved_kw if resolved_kw is not None else existing.keywords_normalized
             next_entities = json.dumps(entities) if entities is not None else existing.entities_json
             next_pinned = is_pinned if is_pinned is not None else existing.is_pinned
+            next_sensitivity = resolved_sens if resolved_sens is not None else existing.sensitivity
             next_status = status if status is not None else existing.status
             next_expires = expires_at if update_expires_at else existing.expires_at
 
@@ -479,7 +627,7 @@ class StorageRepository:
                 """
                 UPDATE memory_items
                 SET category = ?, content = ?, keywords_normalized = ?, entities_json = ?,
-                    is_pinned = ?, status = ?, expires_at = ?, updated_at = ?
+                    is_pinned = ?, sensitivity = ?, status = ?, expires_at = ?, updated_at = ?
                 WHERE id = ?
                 """,
                 (
@@ -488,6 +636,7 @@ class StorageRepository:
                     next_kw,
                     next_entities,
                     1 if next_pinned else 0,
+                    next_sensitivity,
                     next_status,
                     next_expires,
                     now,
@@ -498,9 +647,14 @@ class StorageRepository:
                 f"SELECT {_MEMORY_SELECT_COLUMNS} FROM memory_items WHERE id = ?",
                 (memory_id,),
             ).fetchone()
-            return _row_to_memory(row) if row else None
+            if not row:
+                raise _NothingModifiedRollback()
+            return _row_to_memory(row)
 
-        return await self._worker.execute_tx(_op)
+        try:
+            return await self._execute_mutation_tx(_op)
+        except _NothingModifiedRollback:
+            return None
 
     async def delete_memory(
         self,
@@ -508,14 +662,22 @@ class StorageRepository:
         *,
         trusted_context: TrustedSessionContext | None = None,
         claimed_incognito: bool = False,
+        approval: ApprovalConsumeRecord | None = None,
     ) -> bool:
         self._guard_session(trusted_context=trusted_context, claimed_incognito=claimed_incognito)
 
         def _op(conn: sqlite3.Connection) -> bool:
+            if approval is not None:
+                _consume_approval_in_tx(conn, approval)
             cur = conn.execute("DELETE FROM memory_items WHERE id = ?", (memory_id,))
-            return cur.rowcount > 0
+            if cur.rowcount == 0:
+                raise _NothingModifiedRollback()
+            return True
 
-        return await self._worker.execute_tx(_op)
+        try:
+            return await self._execute_mutation_tx(_op)
+        except _NothingModifiedRollback:
+            return False
 
     async def search_memories_fts(
         self,
@@ -548,8 +710,11 @@ class StorageRepository:
         if not match_expr:
             return []
 
-        now_iso = datetime.now(UTC).isoformat()
-        clauses = ["memory_fts MATCH ?", "(m.expires_at IS NULL OR m.expires_at > ?)"]
+        now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        clauses = [
+            "memory_fts MATCH ?",
+            "(m.expires_at IS NULL OR julianday(m.expires_at) > julianday(?))",
+        ]
         params: list[object] = [match_expr, now_iso]
         if category is not None:
             clauses.append("m.category = ?")
@@ -586,14 +751,26 @@ class StorageRepository:
         *,
         trusted_context: TrustedSessionContext | None = None,
         claimed_incognito: bool = False,
+        include_expired: bool = False,
     ) -> MemoryRecord | None:
         self._guard_session(trusted_context=trusted_context, claimed_incognito=claimed_incognito)
+        now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
         def _op(conn: sqlite3.Connection) -> MemoryRecord | None:
-            r = conn.execute(
-                f"SELECT {_MEMORY_SELECT_COLUMNS} FROM memory_items WHERE id = ?",
-                (memory_id,),
-            ).fetchone()
+            if include_expired:
+                r = conn.execute(
+                    f"SELECT {_MEMORY_SELECT_COLUMNS} FROM memory_items WHERE id = ?",
+                    (memory_id,),
+                ).fetchone()
+            else:
+                r = conn.execute(
+                    f"""
+                    SELECT {_MEMORY_SELECT_COLUMNS}
+                    FROM memory_items
+                    WHERE id = ? AND (expires_at IS NULL OR julianday(expires_at) > julianday(?))
+                    """,
+                    (memory_id, now_iso),
+                ).fetchone()
             return _row_to_memory(r) if r else None
 
         return await self._worker.execute(_op)
