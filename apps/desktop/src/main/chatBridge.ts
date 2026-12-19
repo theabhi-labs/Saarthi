@@ -11,6 +11,7 @@ import {
   type ChatUsagePayload,
 } from '../shared/contracts';
 import type { SidecarConnectionConfig } from './sidecar';
+import { assertValidMainSessionId, type MainSessionIdentity } from './sessionIdentity';
 
 interface RawAiStatusResponse {
   provider?: unknown;
@@ -73,10 +74,19 @@ function parseUsage(raw: unknown): ChatUsagePayload | null {
  */
 export class MainChatBridge {
   private readonly getConnection: () => SidecarConnectionConfig | null;
+  private readonly mainSessionId: string;
   private readonly activeStreams = new Map<string, ActiveStreamEntry>();
 
-  public constructor(getConnection: () => SidecarConnectionConfig | null) {
+  public constructor(
+    getConnection: () => SidecarConnectionConfig | null,
+    sessionIdentity: MainSessionIdentity
+  ) {
     this.getConnection = getConnection;
+    this.mainSessionId = assertValidMainSessionId(sessionIdentity.sessionId);
+  }
+
+  public getMainSessionId(): string {
+    return this.mainSessionId;
   }
 
   public getActiveStreamCount(): number {
@@ -106,6 +116,7 @@ export class MainChatBridge {
           timeout: 3000,
           headers: {
             Authorization: `Bearer ${conn.token}`,
+            'X-Saarthi-Session-Id': this.mainSessionId,
             Accept: 'application/json',
             Connection: 'close',
           },
@@ -250,6 +261,7 @@ export class MainChatBridge {
           'Content-Length': Buffer.byteLength(bodyJson, 'utf-8'),
           Accept: 'text/event-stream',
           Authorization: `Bearer ${conn.token}`,
+          'X-Saarthi-Session-Id': this.mainSessionId,
           Connection: 'close',
         },
       },
@@ -442,6 +454,7 @@ export class MainChatBridge {
           timeout: 1500,
           headers: {
             Authorization: `Bearer ${conn.token}`,
+            'X-Saarthi-Session-Id': this.mainSessionId,
             Accept: 'application/json',
             Connection: 'close',
           },

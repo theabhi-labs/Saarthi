@@ -4,6 +4,7 @@ import http from 'node:http';
 import { PassThrough } from 'node:stream';
 import { describe, expect, it, vi } from 'vitest';
 import { MainChatBridge } from '@main/chatBridge';
+import { createMainSessionIdentity } from '@main/sessionIdentity';
 import {
   generateSessionAuthToken,
   scrubSensitiveOutput,
@@ -246,8 +247,13 @@ describe('Phase 4 SidecarSupervisor, Ordered Shutdown & IPC Chat Validation', ()
   });
 
   it('cancels all active SSE streams cleanly during shutdown via MainChatBridge.cancelAll()', async () => {
+    const seenSessionHeaders: string[] = [];
     // Local mock SSE server holding a stream open until destroyed by MainChatBridge
     const server = http.createServer((req, res) => {
+      const sid = req.headers['x-saarthi-session-id'];
+      if (typeof sid === 'string') {
+        seenSessionHeaders.push(sid);
+      }
       if (req.url === '/api/v1/chat/stream' && req.method === 'POST') {
         res.writeHead(200, { 'Content-Type': 'text/event-stream' });
         res.write('event: delta\ndata: {"request_id":"req_hold","delta":"Part "}\n\n');
@@ -264,7 +270,8 @@ describe('Phase 4 SidecarSupervisor, Ordered Shutdown & IPC Chat Validation', ()
     const port = typeof addr === 'object' && addr !== null ? addr.port : 0;
 
     try {
-      const bridge = new MainChatBridge(() => ({ port, token: 'a'.repeat(64) }));
+      const identity = createMainSessionIdentity();
+      const bridge = new MainChatBridge(() => ({ port, token: 'a'.repeat(64) }), identity);
       const receivedEvents: ChatStreamEvent[] = [];
 
       const ack = bridge.startStream(
@@ -291,6 +298,8 @@ describe('Phase 4 SidecarSupervisor, Ordered Shutdown & IPC Chat Validation', ()
       if (terminal) {
         expect(terminal.code).toBe('request_cancelled');
       }
+      expect(seenSessionHeaders.length).toBeGreaterThanOrEqual(1);
+      expect(seenSessionHeaders.every((hdr) => hdr === bridge.getMainSessionId())).toBe(true);
     } finally {
       server.closeAllConnections();
       await new Promise<void>((resolve) => {

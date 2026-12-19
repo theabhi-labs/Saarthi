@@ -7,6 +7,11 @@ import {
   type BackendHealthStatus,
   type ChatCancelAck,
   type ChatStreamAck,
+  type MemoryDeleteResult,
+  type MemoryItemPayload,
+  type MemoryListPayload,
+  type MemoryProposalListPayload,
+  type MemorySearchPayload,
   type SidecarStatusPayload,
   type UiPreferences,
   type VoiceCancelAck,
@@ -17,10 +22,18 @@ import {
 } from '../shared/contracts';
 import { checkLocalBackendHealth } from './backendHealth';
 import type { MainChatBridge } from './chatBridge';
+import type { MainMemoryBridge } from './memoryBridge';
 import { PreferencesStore } from './preferences';
 import {
   isTrustedIpcSender,
   validateChatStreamPayload,
+  validateMemoryCreatePayload,
+  validateMemoryDeletePayload,
+  validateMemoryId,
+  validateMemoryListPayload,
+  validateMemoryProposalApprovePayload,
+  validateMemorySearchPayload,
+  validateMemoryUpdatePayload,
   validateRequestId,
   validateVoiceCaptureIntentPayload,
   validateVoiceSynthesizePayload,
@@ -38,6 +51,7 @@ export interface IpcDependencies {
   sidecarSupervisor: SidecarSupervisor;
   chatBridge: MainChatBridge;
   voiceBridge: MainVoiceBridge;
+  memoryBridge: MainMemoryBridge;
   voicePermissions: VoicePermissionManager;
 }
 
@@ -61,6 +75,7 @@ export function registerIpcHandlers(deps: IpcDependencies): void {
     sidecarSupervisor,
     chatBridge,
     voiceBridge,
+    memoryBridge,
     voicePermissions,
   } = deps;
 
@@ -202,6 +217,86 @@ export function registerIpcHandlers(deps: IpcDependencies): void {
       const sessionId = validateRequestId(rawSessionId);
       voicePermissions.revokeLease(sessionId);
       return voiceBridge.cancelSession(sessionId);
+    }
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.MEMORY_CREATE,
+    async (event, rawPayload: unknown): Promise<MemoryItemPayload> => {
+      assertTrustedSender(event, devOrigin, bundledIndexPath);
+      const payload = validateMemoryCreatePayload(rawPayload);
+      return memoryBridge.createMemory(payload);
+    }
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.MEMORY_GET,
+    async (event, rawMemoryId: unknown): Promise<MemoryItemPayload> => {
+      assertTrustedSender(event, devOrigin, bundledIndexPath);
+      const memoryId = validateMemoryId(rawMemoryId);
+      return memoryBridge.getMemory(memoryId);
+    }
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.MEMORY_LIST,
+    async (event, rawPayload: unknown): Promise<MemoryListPayload> => {
+      assertTrustedSender(event, devOrigin, bundledIndexPath);
+      const payload = validateMemoryListPayload(rawPayload);
+      return memoryBridge.listMemories(payload);
+    }
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.MEMORY_UPDATE,
+    async (event, rawPayload: unknown): Promise<MemoryItemPayload> => {
+      assertTrustedSender(event, devOrigin, bundledIndexPath);
+      const payload = validateMemoryUpdatePayload(rawPayload);
+      return memoryBridge.updateMemory(payload);
+    }
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.MEMORY_DELETE,
+    async (event, rawPayload: unknown): Promise<MemoryDeleteResult> => {
+      assertTrustedSender(event, devOrigin, bundledIndexPath);
+      const payload = validateMemoryDeletePayload(rawPayload);
+      return memoryBridge.deleteMemory(payload);
+    }
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.MEMORY_SEARCH,
+    async (event, rawPayload: unknown): Promise<MemorySearchPayload> => {
+      assertTrustedSender(event, devOrigin, bundledIndexPath);
+      const payload = validateMemorySearchPayload(rawPayload);
+      return memoryBridge.searchMemories(payload);
+    }
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.MEMORY_PROPOSALS_LIST,
+    async (event): Promise<MemoryProposalListPayload> => {
+      assertTrustedSender(event, devOrigin, bundledIndexPath);
+      return memoryBridge.listProposals();
+    }
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.MEMORY_PROPOSALS_APPROVE,
+    async (event, rawPayload: unknown): Promise<MemoryItemPayload> => {
+      assertTrustedSender(event, devOrigin, bundledIndexPath);
+      const payload = validateMemoryProposalApprovePayload(rawPayload);
+      return memoryBridge.approveProposal(payload);
+    }
+  );
+
+  ipcMain.handle(
+    IPC_CHANNELS.MEMORY_PROPOSALS_DISMISS,
+    async (event, rawProposalId: unknown): Promise<MemoryDeleteResult> => {
+      assertTrustedSender(event, devOrigin, bundledIndexPath);
+      const proposalId = validateMemoryId(rawProposalId);
+      return memoryBridge.dismissProposal(proposalId);
     }
   );
 

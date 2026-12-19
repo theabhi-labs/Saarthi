@@ -201,6 +201,17 @@ function installMockVoiceDesktopBridge(options?: {
         return Promise.resolve({ sessionId, cancelled: true });
       },
     },
+    memory: {
+      create: () => Promise.reject(new Error('Stubbed out')),
+      get: () => Promise.reject(new Error('Stubbed out')),
+      list: () => Promise.resolve({ items: [], page: 1, pageSize: 20, total: 0, totalPages: 0 }),
+      update: () => Promise.reject(new Error('Stubbed out')),
+      delete: () => Promise.reject(new Error('Stubbed out')),
+      search: () => Promise.resolve({ query: '', items: [], totalReturned: 0 }),
+      listProposals: () => Promise.resolve({ items: [], total: 0 }),
+      approveProposal: () => Promise.reject(new Error('Stubbed out')),
+      dismissProposal: () => Promise.reject(new Error('Stubbed out')),
+    },
     windowControls: {
       minimize: () => Promise.resolve(),
       toggleMaximize: () => Promise.resolve(),

@@ -1,9 +1,11 @@
-import { app, BrowserWindow, session } from 'electron';
+import { app, BrowserWindow, dialog, session } from 'electron';
 import path from 'node:path';
 import { IPC_CHANNELS } from '../shared/contracts';
 import { MainChatBridge } from './chatBridge';
 import { registerIpcHandlers } from './ipc';
+import { MainMemoryBridge } from './memoryBridge';
 import { PreferencesStore } from './preferences';
+import { createMainSessionIdentity } from './sessionIdentity';
 import {
   getMainWindowWebPreferences,
   getRendererCspPolicy,
@@ -18,6 +20,7 @@ let mainWindow: BrowserWindow | null = null;
 let sidecarSupervisor: SidecarSupervisor | null = null;
 let chatBridge: MainChatBridge | null = null;
 let voiceBridge: MainVoiceBridge | null = null;
+let memoryBridge: MainMemoryBridge | null = null;
 let voicePermissions: VoicePermissionManager | null = null;
 let shutdownCompleted = false;
 let shutdownInProgress = false;
@@ -155,8 +158,45 @@ if (!singleInstanceLock) {
         }
       },
     });
-    chatBridge = new MainChatBridge(() => sidecarSupervisor?.getConnectionConfig() ?? null);
+    const mainSessionIdentity = createMainSessionIdentity();
+    chatBridge = new MainChatBridge(
+      () => sidecarSupervisor?.getConnectionConfig() ?? null,
+      mainSessionIdentity
+    );
     voiceBridge = new MainVoiceBridge(() => sidecarSupervisor?.getConnectionConfig() ?? null);
+    memoryBridge = new MainMemoryBridge({
+      getConnection: () => sidecarSupervisor?.getConnectionConfig() ?? null,
+      sessionIdentity: mainSessionIdentity,
+      confirmMemoryAction: async (req) => {
+        const actionLabel =
+          req.operation === 'create'
+            ? 'Save Memory'
+            : req.operation === 'update'
+              ? 'Update Memory'
+              : 'Delete Memory';
+        const detailLines = [
+          `Operation: ${req.operation.toUpperCase()}`,
+          ...(req.memoryId ? [`Memory ID: ${req.memoryId}`] : []),
+          ...(req.category ? [`Category: ${req.category}`] : []),
+          ...(req.contentPreview ? [`Preview: ${req.contentPreview}`] : []),
+        ];
+        const msgOpts = {
+          type: 'question' as const,
+          buttons: ['Approve Once', 'Cancel'],
+          defaultId: 1,
+          cancelId: 1,
+          title: `Saarthi — Confirm ${actionLabel}`,
+          message: `Allow Saarthi to ${req.operation} this long-term memory?`,
+          detail: detailLines.join('\n'),
+          noLink: true,
+        };
+        const result =
+          mainWindow && !mainWindow.isDestroyed()
+            ? await dialog.showMessageBox(mainWindow, msgOpts)
+            : await dialog.showMessageBox(msgOpts);
+        return result.response === 0;
+      },
+    });
 
     registerIpcHandlers({
       devOrigin,
@@ -166,6 +206,7 @@ if (!singleInstanceLock) {
       sidecarSupervisor,
       chatBridge,
       voiceBridge,
+      memoryBridge,
       voicePermissions,
     });
 

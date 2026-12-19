@@ -5,6 +5,13 @@ import { fileURLToPath } from 'node:url';
 import type {
   ChatStreamRequestPayload,
   ChatTurnInput,
+  MemoryCreateInput,
+  MemoryDeleteInput,
+  MemoryListInput,
+  MemoryProposalApproveInput,
+  MemorySearchInput,
+  MemoryStatus,
+  MemoryUpdateInput,
   ReducedMotionMode,
   ThemeMode,
   UiPreferences,
@@ -581,4 +588,382 @@ export function validateAndResolveDataDir(rawDir: string): string {
     fs.mkdirSync(trimmed, { recursive: true });
   }
   return fs.realpathSync(trimmed);
+}
+
+const MEMORY_ID_PATTERN = /^[A-Za-z0-9_-]{4,64}$/;
+
+export function validateMemoryId(raw: unknown): string {
+  if (typeof raw !== 'string' || !MEMORY_ID_PATTERN.test(raw.trim())) {
+    throw new Error('Malformed memoryId in IPC payload.');
+  }
+  return raw.trim();
+}
+
+export function validateMemoryCreatePayload(raw: unknown): MemoryCreateInput {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new Error('Invalid memory create payload.');
+  }
+  const record = raw as Record<string, unknown>;
+  const allowedKeys = new Set([
+    'category',
+    'content',
+    'entities',
+    'sourceConversationId',
+    'sourceMessageId',
+    'isPinned',
+    'confidence',
+    'expiresAt',
+    'sensitiveConsentAcknowledged',
+  ]);
+  for (const key of Object.keys(record)) {
+    if (!allowedKeys.has(key)) {
+      throw new Error(`Disallowed memory create key: "${key}".`);
+    }
+  }
+  const category = record['category'];
+  const content = record['content'];
+  if (typeof category !== 'string' || category.trim().length === 0 || category.length > 32) {
+    throw new Error('Invalid memory category.');
+  }
+  if (typeof content !== 'string' || content.trim().length === 0 || content.length > 600) {
+    throw new Error('Memory content must be 1..600 characters.');
+  }
+
+  let entities: string[] | undefined;
+  if ('entities' in record && record['entities'] !== undefined) {
+    if (!Array.isArray(record['entities']) || record['entities'].length > 12) {
+      throw new Error('Invalid memory entities list.');
+    }
+    entities = record['entities'].map((item) => {
+      if (typeof item !== 'string') {
+        throw new Error('Memory entity must be a string.');
+      }
+      return item;
+    });
+  }
+
+  const sourceConversationId = record['sourceConversationId'];
+  if (
+    sourceConversationId !== undefined &&
+    sourceConversationId !== null &&
+    (typeof sourceConversationId !== 'string' || !MEMORY_ID_PATTERN.test(sourceConversationId))
+  ) {
+    throw new Error('Invalid sourceConversationId.');
+  }
+
+  const sourceMessageId = record['sourceMessageId'];
+  if (
+    sourceMessageId !== undefined &&
+    sourceMessageId !== null &&
+    (typeof sourceMessageId !== 'string' || !MEMORY_ID_PATTERN.test(sourceMessageId))
+  ) {
+    throw new Error('Invalid sourceMessageId.');
+  }
+
+  const isPinned = record['isPinned'];
+  if (isPinned !== undefined && typeof isPinned !== 'boolean') {
+    throw new Error('Invalid isPinned value.');
+  }
+
+  const confidence = record['confidence'];
+  if (
+    confidence !== undefined &&
+    (typeof confidence !== 'number' ||
+      !Number.isFinite(confidence) ||
+      confidence < 0 ||
+      confidence > 1)
+  ) {
+    throw new Error('Invalid confidence value.');
+  }
+
+  const expiresAt = record['expiresAt'];
+  if (
+    expiresAt !== undefined &&
+    expiresAt !== null &&
+    (typeof expiresAt !== 'string' || expiresAt.length > 64)
+  ) {
+    throw new Error('Invalid expiresAt value.');
+  }
+
+  const sensitiveConsentAcknowledged = record['sensitiveConsentAcknowledged'];
+  if (
+    sensitiveConsentAcknowledged !== undefined &&
+    typeof sensitiveConsentAcknowledged !== 'boolean'
+  ) {
+    throw new Error('Invalid sensitiveConsentAcknowledged value.');
+  }
+
+  return {
+    category: category.trim(),
+    content,
+    ...(entities !== undefined ? { entities } : {}),
+    ...(sourceConversationId !== undefined ? { sourceConversationId } : {}),
+    ...(sourceMessageId !== undefined ? { sourceMessageId } : {}),
+    ...(isPinned !== undefined ? { isPinned } : {}),
+    ...(confidence !== undefined ? { confidence } : {}),
+    ...(expiresAt !== undefined ? { expiresAt } : {}),
+    ...(sensitiveConsentAcknowledged !== undefined ? { sensitiveConsentAcknowledged } : {}),
+  };
+}
+
+export function validateMemoryUpdatePayload(raw: unknown): MemoryUpdateInput {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new Error('Invalid memory update payload.');
+  }
+  const record = raw as Record<string, unknown>;
+  const allowedKeys = new Set([
+    'memoryId',
+    'category',
+    'content',
+    'entities',
+    'isPinned',
+    'status',
+    'expiresAt',
+    'clearExpiresAt',
+    'sensitiveConsentAcknowledged',
+  ]);
+  for (const key of Object.keys(record)) {
+    if (!allowedKeys.has(key)) {
+      throw new Error(`Disallowed memory update key: "${key}".`);
+    }
+  }
+  const memoryId = validateMemoryId(record['memoryId']);
+  const category = record['category'];
+  if (
+    category !== undefined &&
+    (typeof category !== 'string' || category.trim().length === 0 || category.length > 32)
+  ) {
+    throw new Error('Invalid category in memory update.');
+  }
+  const content = record['content'];
+  if (
+    content !== undefined &&
+    (typeof content !== 'string' || content.trim().length === 0 || content.length > 600)
+  ) {
+    throw new Error('Invalid content in memory update.');
+  }
+  let entities: string[] | undefined;
+  if ('entities' in record && record['entities'] !== undefined) {
+    if (!Array.isArray(record['entities']) || record['entities'].length > 12) {
+      throw new Error('Invalid entities in memory update.');
+    }
+    entities = record['entities'].map((item) => {
+      if (typeof item !== 'string') {
+        throw new Error('Memory entity must be a string.');
+      }
+      return item;
+    });
+  }
+  const isPinned = record['isPinned'];
+  if (isPinned !== undefined && typeof isPinned !== 'boolean') {
+    throw new Error('Invalid isPinned in memory update.');
+  }
+  const status = record['status'];
+  if (status !== undefined && status !== 'active' && status !== 'superseded') {
+    throw new Error('Invalid status in memory update.');
+  }
+  const expiresAt = record['expiresAt'];
+  if (
+    expiresAt !== undefined &&
+    expiresAt !== null &&
+    (typeof expiresAt !== 'string' || expiresAt.length > 64)
+  ) {
+    throw new Error('Invalid expiresAt in memory update.');
+  }
+  const clearExpiresAt = record['clearExpiresAt'];
+  if (clearExpiresAt !== undefined && typeof clearExpiresAt !== 'boolean') {
+    throw new Error('Invalid clearExpiresAt in memory update.');
+  }
+  const sensitiveConsentAcknowledged = record['sensitiveConsentAcknowledged'];
+  if (
+    sensitiveConsentAcknowledged !== undefined &&
+    typeof sensitiveConsentAcknowledged !== 'boolean'
+  ) {
+    throw new Error('Invalid sensitiveConsentAcknowledged in memory update.');
+  }
+
+  return {
+    memoryId,
+    ...(category !== undefined ? { category: category.trim() } : {}),
+    ...(content !== undefined ? { content } : {}),
+    ...(entities !== undefined ? { entities } : {}),
+    ...(isPinned !== undefined ? { isPinned } : {}),
+    ...(status !== undefined ? { status } : {}),
+    ...(expiresAt !== undefined ? { expiresAt } : {}),
+    ...(clearExpiresAt !== undefined ? { clearExpiresAt } : {}),
+    ...(sensitiveConsentAcknowledged !== undefined ? { sensitiveConsentAcknowledged } : {}),
+  };
+}
+
+export function validateMemoryDeletePayload(raw: unknown): MemoryDeleteInput {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new Error('Invalid memory delete payload.');
+  }
+  const record = raw as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (key !== 'memoryId') {
+      throw new Error(`Disallowed memory delete key: "${key}".`);
+    }
+  }
+  return { memoryId: validateMemoryId(record['memoryId']) };
+}
+
+function isMemoryStatus(val: unknown): val is MemoryStatus {
+  return val === 'pending' || val === 'active' || val === 'superseded';
+}
+
+export function validateMemoryListPayload(raw: unknown): MemoryListInput {
+  if (raw === undefined) {
+    return {};
+  }
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new Error('Invalid memory list payload.');
+  }
+  const record = raw as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (!new Set(['category', 'status', 'page', 'pageSize']).has(key)) {
+      throw new Error(`Disallowed memory list key: "${key}".`);
+    }
+  }
+  const category = record['category'];
+  if (
+    category !== undefined &&
+    category !== null &&
+    (typeof category !== 'string' || category.length > 32)
+  ) {
+    throw new Error('Invalid category in memory list.');
+  }
+  const status = record['status'];
+  if (status !== undefined && status !== null && !isMemoryStatus(status)) {
+    throw new Error('Invalid status in memory list.');
+  }
+  const page = record['page'];
+  if (
+    page !== undefined &&
+    (typeof page !== 'number' || !Number.isInteger(page) || page < 1 || page > 10000)
+  ) {
+    throw new Error('Invalid page in memory list.');
+  }
+  const pageSize = record['pageSize'];
+  if (
+    pageSize !== undefined &&
+    (typeof pageSize !== 'number' || !Number.isInteger(pageSize) || pageSize < 1 || pageSize > 100)
+  ) {
+    throw new Error('Invalid pageSize in memory list.');
+  }
+  return {
+    ...(category !== undefined ? { category } : {}),
+    ...(status !== undefined ? { status } : {}),
+    ...(page !== undefined ? { page } : {}),
+    ...(pageSize !== undefined ? { pageSize } : {}),
+  };
+}
+
+export function validateMemorySearchPayload(raw: unknown): MemorySearchInput {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new Error('Invalid memory search payload.');
+  }
+  const record = raw as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (!new Set(['query', 'category', 'status', 'limit']).has(key)) {
+      throw new Error(`Disallowed memory search key: "${key}".`);
+    }
+  }
+  const query = record['query'];
+  if (typeof query !== 'string' || query.trim().length === 0 || query.length > 256) {
+    throw new Error('Search query must be 1..256 characters.');
+  }
+  const category = record['category'];
+  if (
+    category !== undefined &&
+    category !== null &&
+    (typeof category !== 'string' || category.length > 32)
+  ) {
+    throw new Error('Invalid category in memory search.');
+  }
+  const status = record['status'];
+  if (status !== undefined && status !== null && !isMemoryStatus(status)) {
+    throw new Error('Invalid status in memory search.');
+  }
+  const limit = record['limit'];
+  if (
+    limit !== undefined &&
+    (typeof limit !== 'number' || !Number.isInteger(limit) || limit < 1 || limit > 25)
+  ) {
+    throw new Error('Invalid limit in memory search.');
+  }
+  return {
+    query: query.trim(),
+    ...(category !== undefined ? { category } : {}),
+    ...(status !== undefined ? { status } : {}),
+    ...(limit !== undefined ? { limit } : {}),
+  };
+}
+
+export function validateMemoryProposalApprovePayload(raw: unknown): MemoryProposalApproveInput {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new Error('Invalid proposal approve payload.');
+  }
+  const record = raw as Record<string, unknown>;
+  const allowedKeys = new Set([
+    'proposalId',
+    'category',
+    'content',
+    'entities',
+    'isPinned',
+    'expiresAt',
+  ]);
+  for (const key of Object.keys(record)) {
+    if (!allowedKeys.has(key)) {
+      throw new Error(`Disallowed proposal approve key: "${key}".`);
+    }
+  }
+  const proposalId = validateMemoryId(record['proposalId']);
+  const category = record['category'];
+  if (
+    category !== undefined &&
+    (typeof category !== 'string' || category.trim().length === 0 || category.length > 32)
+  ) {
+    throw new Error('Invalid category in proposal approval.');
+  }
+  const content = record['content'];
+  if (
+    content !== undefined &&
+    (typeof content !== 'string' || content.trim().length === 0 || content.length > 600)
+  ) {
+    throw new Error('Invalid content in proposal approval.');
+  }
+  let entities: string[] | undefined;
+  if ('entities' in record && record['entities'] !== undefined) {
+    if (!Array.isArray(record['entities']) || record['entities'].length > 12) {
+      throw new Error('Invalid entities in proposal approval.');
+    }
+    entities = record['entities'].map((item) => {
+      if (typeof item !== 'string') {
+        throw new Error('Memory entity must be a string.');
+      }
+      return item;
+    });
+  }
+  const isPinned = record['isPinned'];
+  if (isPinned !== undefined && typeof isPinned !== 'boolean') {
+    throw new Error('Invalid isPinned in proposal approval.');
+  }
+  const expiresAt = record['expiresAt'];
+  if (
+    expiresAt !== undefined &&
+    expiresAt !== null &&
+    (typeof expiresAt !== 'string' || expiresAt.length > 64)
+  ) {
+    throw new Error('Invalid expiresAt in proposal approval.');
+  }
+
+  return {
+    proposalId,
+    ...(category !== undefined ? { category: category.trim() } : {}),
+    ...(content !== undefined ? { content } : {}),
+    ...(entities !== undefined ? { entities } : {}),
+    ...(isPinned !== undefined ? { isPinned } : {}),
+    ...(expiresAt !== undefined ? { expiresAt } : {}),
+  };
 }

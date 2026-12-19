@@ -206,6 +206,129 @@ export interface VoiceCancelAck {
   cancelled: boolean;
 }
 
+export type MemoryCategory =
+  | 'preference'
+  | 'personal_context'
+  | 'project_context'
+  | 'goal'
+  | 'fact'
+  | 'workflow'
+  | 'alias'
+  | 'other';
+
+export type MemoryStatus = 'pending' | 'active' | 'superseded';
+
+export interface MemoryProvenance {
+  sourceConversationId: string | null;
+  sourceMessageId: string | null;
+  approvalSource: string;
+}
+
+export interface MemoryItemPayload {
+  id: string;
+  category: MemoryCategory;
+  content: string;
+  entities: string[];
+  isPinned: boolean;
+  confidence: number;
+  status: MemoryStatus;
+  sensitivity: string;
+  expiresAt: string | null;
+  lastRecalledAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  provenance: MemoryProvenance;
+}
+
+export interface MemoryCreateInput {
+  category: string;
+  content: string;
+  entities?: string[];
+  sourceConversationId?: string | null;
+  sourceMessageId?: string | null;
+  isPinned?: boolean;
+  confidence?: number;
+  expiresAt?: string | null;
+  sensitiveConsentAcknowledged?: boolean;
+}
+
+export interface MemoryUpdateInput {
+  memoryId: string;
+  category?: string;
+  content?: string;
+  entities?: string[];
+  isPinned?: boolean;
+  status?: 'active' | 'superseded';
+  expiresAt?: string | null;
+  clearExpiresAt?: boolean;
+  sensitiveConsentAcknowledged?: boolean;
+}
+
+export interface MemoryDeleteInput {
+  memoryId: string;
+}
+
+export interface MemoryListInput {
+  category?: string | null;
+  status?: MemoryStatus | null;
+  page?: number;
+  pageSize?: number;
+}
+
+export interface MemoryListPayload {
+  items: MemoryItemPayload[];
+  page: number;
+  pageSize: number;
+  total: number;
+  totalPages: number;
+}
+
+export interface MemorySearchInput {
+  query: string;
+  category?: string | null;
+  status?: MemoryStatus | null;
+  limit?: number;
+}
+
+export interface MemorySearchPayload {
+  query: string;
+  items: Array<{ memory: MemoryItemPayload; relevanceScore: number }>;
+  totalReturned: number;
+}
+
+export interface MemoryDeleteResult {
+  id: string;
+  deleted: boolean;
+}
+
+export interface MemoryProposalPayload {
+  proposalId: string;
+  category: MemoryCategory;
+  content: string;
+  entities: string[];
+  confidence: number;
+  reason: string;
+  sourceTurnId: string;
+  sourceConversationId: string | null;
+  sourceMessageId: string | null;
+  createdAt: string;
+  status: 'pending';
+}
+
+export interface MemoryProposalListPayload {
+  items: MemoryProposalPayload[];
+  total: number;
+}
+
+export interface MemoryProposalApproveInput {
+  proposalId: string;
+  category?: string;
+  content?: string;
+  entities?: string[];
+  isPinned?: boolean;
+  expiresAt?: string | null;
+}
+
 export const IPC_CHANNELS = {
   APP_GET_INFO: 'saarthi:app:getInfo',
   PREFERENCES_GET: 'saarthi:preferences:get',
@@ -225,6 +348,15 @@ export const IPC_CHANNELS = {
   VOICE_TRANSCRIBE: 'saarthi:voice:transcribe',
   VOICE_SYNTHESIZE: 'saarthi:voice:synthesize',
   VOICE_CANCEL: 'saarthi:voice:cancel',
+  MEMORY_CREATE: 'saarthi:memory:create',
+  MEMORY_GET: 'saarthi:memory:get',
+  MEMORY_LIST: 'saarthi:memory:list',
+  MEMORY_UPDATE: 'saarthi:memory:update',
+  MEMORY_DELETE: 'saarthi:memory:delete',
+  MEMORY_SEARCH: 'saarthi:memory:search',
+  MEMORY_PROPOSALS_LIST: 'saarthi:memory:listProposals',
+  MEMORY_PROPOSALS_APPROVE: 'saarthi:memory:approveProposal',
+  MEMORY_PROPOSALS_DISMISS: 'saarthi:memory:dismissProposal',
   WINDOW_MINIMIZE: 'saarthi:window:minimize',
   WINDOW_TOGGLE_MAXIMIZE: 'saarthi:window:toggleMaximize',
   WINDOW_CLOSE: 'saarthi:window:close',
@@ -249,6 +381,17 @@ export interface SaarthiDesktopApi {
     transcribe: (payload: VoiceTranscribePayload) => Promise<VoiceTranscribeResult>;
     synthesize: (payload: VoiceSynthesizePayload) => Promise<VoiceSynthesizeResult>;
     cancel: (sessionId: string) => Promise<VoiceCancelAck>;
+  };
+  memory: {
+    create: (payload: MemoryCreateInput) => Promise<MemoryItemPayload>;
+    get: (memoryId: string) => Promise<MemoryItemPayload>;
+    list: (payload?: MemoryListInput) => Promise<MemoryListPayload>;
+    update: (payload: MemoryUpdateInput) => Promise<MemoryItemPayload>;
+    delete: (payload: MemoryDeleteInput) => Promise<MemoryDeleteResult>;
+    search: (payload: MemorySearchInput) => Promise<MemorySearchPayload>;
+    listProposals: () => Promise<MemoryProposalListPayload>;
+    approveProposal: (payload: MemoryProposalApproveInput) => Promise<MemoryItemPayload>;
+    dismissProposal: (proposalId: string) => Promise<MemoryDeleteResult>;
   };
   preferences: {
     get: () => Promise<UiPreferences>;

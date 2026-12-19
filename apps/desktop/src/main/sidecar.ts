@@ -10,6 +10,7 @@ import { validateAndResolveDataDir } from './security';
 export interface SidecarConnectionConfig {
   port: number;
   token: string;
+  approvalSecret?: string;
 }
 
 export interface SidecarProcessHandle {
@@ -61,7 +62,10 @@ export function scrubSensitiveOutput(text: string): string {
   return text
     .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, 'Bearer [REDACTED]')
     .replace(/(AIza|AQ\.)[0-9A-Za-z\-_]{10,}/g, '[REDACTED_KEY]')
-    .replace(/(SAARTHI_AUTH_TOKEN|GEMINI_API_KEY)\s*=\s*\S+/gi, '$1=[REDACTED]');
+    .replace(
+      /(SAARTHI_AUTH_TOKEN|SAARTHI_APPROVAL_SECRET|GEMINI_API_KEY)\s*=\s*\S+/gi,
+      '$1=[REDACTED]'
+    );
 }
 
 export function generateSessionAuthToken(): string {
@@ -189,6 +193,7 @@ export class SidecarSupervisor {
   private childExitPromise: Promise<void> | null = null;
   private port: number | null = null;
   private token: string | null = null;
+  private approvalSecret: string | null = null;
   private stopping = false;
   private startInFlight: Promise<SidecarStatusPayload> | null = null;
   private stopInFlight: Promise<SidecarStopResult> | null = null;
@@ -245,7 +250,11 @@ export class SidecarSupervisor {
     ) {
       return null;
     }
-    return { port: this.port, token: this.token };
+    return {
+      port: this.port,
+      token: this.token,
+      ...(this.approvalSecret !== null ? { approvalSecret: this.approvalSecret } : {}),
+    };
   }
 
   public async start(): Promise<SidecarStatusPayload> {
@@ -273,6 +282,7 @@ export class SidecarSupervisor {
         await this.forceTerminateActiveChild();
         this.port = null;
         this.token = null;
+        this.approvalSecret = null;
         this.updateStatus('failed', safeMessage);
         return this.getStatus();
       })
@@ -359,6 +369,7 @@ export class SidecarSupervisor {
     this.childExitPromise = null;
     this.port = null;
     this.token = null;
+    this.approvalSecret = null;
     this.updateStatus('stopped', this.status.lastError);
 
     return { graceful, forcedFallback };
@@ -441,7 +452,9 @@ export class SidecarSupervisor {
     });
 
     const sessionToken = this.generateToken();
+    const approvalSecret = generateSessionAuthToken();
     this.token = sessionToken;
+    this.approvalSecret = approvalSecret;
     this.port = null;
 
     const childEnv: NodeJS.ProcessEnv = { ...process.env };
@@ -449,6 +462,7 @@ export class SidecarSupervisor {
     delete childEnv['SAARTHI_DB_PATH'];
     delete childEnv['SAARTHI_ALLOW_DB_PATH_OVERRIDE'];
     childEnv['SAARTHI_AUTH_TOKEN'] = sessionToken;
+    childEnv['SAARTHI_APPROVAL_SECRET'] = approvalSecret;
     childEnv['SAARTHI_BACKEND_PORT'] = '0';
     childEnv['PYTHONUNBUFFERED'] = '1';
     if (this.dataDirOverride !== undefined) {

@@ -8,6 +8,17 @@ import {
   type ChatStreamAck,
   type ChatStreamEvent,
   type ChatStreamRequestPayload,
+  type MemoryCreateInput,
+  type MemoryDeleteInput,
+  type MemoryDeleteResult,
+  type MemoryItemPayload,
+  type MemoryListInput,
+  type MemoryListPayload,
+  type MemoryProposalApproveInput,
+  type MemoryProposalListPayload,
+  type MemorySearchInput,
+  type MemorySearchPayload,
+  type MemoryUpdateInput,
   type SaarthiDesktopApi,
   type SidecarStatusPayload,
   type UiPreferences,
@@ -65,6 +76,32 @@ const saarthiDesktopApi: SaarthiDesktopApi = {
       ipcRenderer.invoke(IPC_CHANNELS.VOICE_SYNTHESIZE, payload) as Promise<VoiceSynthesizeResult>,
     cancel: (sessionId: string) =>
       ipcRenderer.invoke(IPC_CHANNELS.VOICE_CANCEL, sessionId) as Promise<VoiceCancelAck>,
+  },
+  memory: {
+    create: (payload: MemoryCreateInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.MEMORY_CREATE, payload) as Promise<MemoryItemPayload>,
+    get: (memoryId: string) =>
+      ipcRenderer.invoke(IPC_CHANNELS.MEMORY_GET, memoryId) as Promise<MemoryItemPayload>,
+    list: (payload?: MemoryListInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.MEMORY_LIST, payload) as Promise<MemoryListPayload>,
+    update: (payload: MemoryUpdateInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.MEMORY_UPDATE, payload) as Promise<MemoryItemPayload>,
+    delete: (payload: MemoryDeleteInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.MEMORY_DELETE, payload) as Promise<MemoryDeleteResult>,
+    search: (payload: MemorySearchInput) =>
+      ipcRenderer.invoke(IPC_CHANNELS.MEMORY_SEARCH, payload) as Promise<MemorySearchPayload>,
+    listProposals: () =>
+      ipcRenderer.invoke(IPC_CHANNELS.MEMORY_PROPOSALS_LIST) as Promise<MemoryProposalListPayload>,
+    approveProposal: (payload: MemoryProposalApproveInput) =>
+      ipcRenderer.invoke(
+        IPC_CHANNELS.MEMORY_PROPOSALS_APPROVE,
+        payload
+      ) as Promise<MemoryItemPayload>,
+    dismissProposal: (proposalId: string) =>
+      ipcRenderer.invoke(
+        IPC_CHANNELS.MEMORY_PROPOSALS_DISMISS,
+        proposalId
+      ) as Promise<MemoryDeleteResult>,
   },
   preferences: {
     get: () => ipcRenderer.invoke(IPC_CHANNELS.PREFERENCES_GET) as Promise<UiPreferences>,

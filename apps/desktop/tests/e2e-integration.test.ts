@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import { MainChatBridge } from '@main/chatBridge';
+import { createMainSessionIdentity } from '@main/sessionIdentity';
 import { SidecarSupervisor } from '@main/sidecar';
 import {
   DEFAULT_UI_PREFERENCES,
@@ -45,7 +46,8 @@ describe.skipIf(shouldSkipWithoutVenv)(
           chatBridge.cancelAll();
         },
       });
-      chatBridge = new MainChatBridge(() => supervisor.getConnectionConfig());
+      const sessionIdentity = createMainSessionIdentity();
+      chatBridge = new MainChatBridge(() => supervisor.getConnectionConfig(), sessionIdentity);
 
       const status = await supervisor.start();
       expect(status.state).toBe('ready');
@@ -141,6 +143,18 @@ describe.skipIf(shouldSkipWithoutVenv)(
               fallbackReason: null,
             }),
           cancel: (sessionId) => Promise.resolve({ sessionId, cancelled: true }),
+        },
+        memory: {
+          create: () => Promise.reject(new Error('Stubbed out')),
+          get: () => Promise.reject(new Error('Stubbed out')),
+          list: () =>
+            Promise.resolve({ items: [], page: 1, pageSize: 20, total: 0, totalPages: 0 }),
+          update: () => Promise.reject(new Error('Stubbed out')),
+          delete: () => Promise.reject(new Error('Stubbed out')),
+          search: () => Promise.resolve({ query: '', items: [], totalReturned: 0 }),
+          listProposals: () => Promise.resolve({ items: [], total: 0 }),
+          approveProposal: () => Promise.reject(new Error('Stubbed out')),
+          dismissProposal: () => Promise.reject(new Error('Stubbed out')),
         },
         windowControls: {
           minimize: async () => {},
