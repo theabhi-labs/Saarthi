@@ -87,8 +87,20 @@ Baseline reference hardware: Windows 10/11, Ryzen 5 class CPU (`6C/12T`), `8 GB`
 3. **Gemini Extraction Cost/Availability:** Post-turn extraction stays decoupled, pre-filtered for trivial chitchat, and gracefully fault-tolerant (`503`/timeout never fails user chat).
 
 **Stage 2 Exit Gate — Confirm Approval Before Stage 3:**
-- [ ] Approve `ADR-P6-01`: Stdlib `sqlite3` + Dedicated Single-Thread `DbWorker` (`0` new deps)
-- [ ] Approve `ADR-P6-02`: Plain SQLite 3 WAL + Zero-Secrets Filter + Honest Disclosure
-- [ ] Approve `ADR-P6-03`: Separate Non-Blocking Post-Turn Structured Extraction (`Ask Before Saving` default)
-- [ ] Approve `ADR-P6-04`: Persisted Conversations + Long-Term Memories with Independent Retention & Hard Delete
-- [ ] Approve `ADR-P6-05`: Backend-Enforced Zero-Disk / Zero-Recall Incognito Mode Included in Phase 6
+- [x] Approve `ADR-P6-01`: Stdlib `sqlite3` (`3.45.3` + `FTS5`) via Dedicated Single-Thread `DbWorker` (`0` new dependencies)
+- [x] Approve `ADR-P6-02`: Plain SQLite 3 WAL + Zero-Secrets Filter + Honest Disclosure
+- [x] Approve `ADR-P6-03`: Separate Non-Blocking Post-Turn Structured Extraction (`Ask Before Saving` default)
+- [x] Approve `ADR-P6-04`: Persisted Conversations + Long-Term Memories with Independent Retention & Hard Delete
+- [x] Approve `ADR-P6-05`: Backend-Enforced Zero-Disk / Zero-Recall Incognito Mode Included in Phase 6
+
+---
+
+## 6. Stage Implementation Progress Tracker
+
+| Stage | Deliverable | Status |
+| :--- | :--- | :--- |
+| Stage 1–2 | Repository Audit, Requirements, ADRs, Architecture & Security Design | **COMPLETE** |
+| Stage 3 | SQLite Storage Foundation, `DbWorker`, Forward Migrations `0001`, Incognito Boundary | **COMPLETE** *(Remote CI pending push)* |
+| Stage 4 + Remediation | Memory Service, CRUD/FTS5 API, 256-bit Single-Use Main Approval System (`MainMemoryBridge`), Atomic Single-TX Ledger/Mutation, Layered Secret/Luhn/UTC Expiry Hardening (`0002`–`0003`) | **COMPLETE** *(Locally validated — remote CI not yet verified)* |
+| **Stage 5** | **Decoupled Gemini Memory Extraction (`MemoryExtractionOrchestrator`), Volatile Proposal Queue, Cross-Session `owner_session_id` Isolation, Main-Owned `MainSessionIdentity` (`MainChatBridge` + `MainMemoryBridge` + `chat.py`), and Case-Insensitive Prompt Framing** | **COMPLETE (Local Audit)** *(Locally validated: 52 Vitest, 59 Pytest; remote CI, live Gemini, and interactive OS dialog clicks not yet verified)* |
+| Stage 6+ | Memory Retrieval & Prompt Injection (`retriever.py`), HTTP Incognito Session Registration, Memory Inspector & Conversations Archive UI | **NOT STARTED** |
