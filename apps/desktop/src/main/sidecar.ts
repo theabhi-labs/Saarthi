@@ -5,6 +5,7 @@ import http from 'node:http';
 import path from 'node:path';
 import type { SidecarLifecycleState, SidecarStatusPayload } from '../shared/contracts';
 import { checkLocalBackendHealth } from './backendHealth';
+import { validateAndResolveDataDir } from './security';
 
 export interface SidecarConnectionConfig {
   port: number;
@@ -27,6 +28,7 @@ export interface SidecarStopResult {
 export interface SidecarSupervisorOptions {
   backendDir?: string;
   pythonExecutable?: string;
+  dataDir?: string;
   startupTimeoutMs?: number;
   gracefulShutdownTimeoutMs?: number;
   maxRestartsInWindow?: number;
@@ -171,6 +173,7 @@ export class SidecarSupervisor {
   private readonly restartBaseDelayMs: number;
   private readonly backendDirOverride: string | undefined;
   private readonly pythonExeOverride: string | undefined;
+  private readonly dataDirOverride: string | undefined;
   private readonly isPackaged: boolean;
   private readonly resourcesPath: string | undefined;
   private readonly onStatusChange: ((status: SidecarStatusPayload) => void) | undefined;
@@ -203,6 +206,7 @@ export class SidecarSupervisor {
   public constructor(options: SidecarSupervisorOptions = {}) {
     this.backendDirOverride = options.backendDir;
     this.pythonExeOverride = options.pythonExecutable;
+    this.dataDirOverride = options.dataDir;
     this.startupTimeoutMs = options.startupTimeoutMs ?? 12_000;
     this.gracefulShutdownTimeoutMs = options.gracefulShutdownTimeoutMs ?? 3_000;
     this.maxRestartsInWindow = options.maxRestartsInWindow ?? 3;
@@ -442,9 +446,14 @@ export class SidecarSupervisor {
 
     const childEnv: NodeJS.ProcessEnv = { ...process.env };
     delete childEnv['ELECTRON_RUN_AS_NODE'];
+    delete childEnv['SAARTHI_DB_PATH'];
+    delete childEnv['SAARTHI_ALLOW_DB_PATH_OVERRIDE'];
     childEnv['SAARTHI_AUTH_TOKEN'] = sessionToken;
     childEnv['SAARTHI_BACKEND_PORT'] = '0';
     childEnv['PYTHONUNBUFFERED'] = '1';
+    if (this.dataDirOverride !== undefined) {
+      childEnv['SAARTHI_DATA_DIR'] = validateAndResolveDataDir(this.dataDirOverride);
+    }
 
     let handle: SidecarProcessHandle;
     try {

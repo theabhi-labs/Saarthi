@@ -68,6 +68,15 @@ class AppSettings(BaseSettings):
     )
     voice_request_timeout_seconds: float = Field(default=25.0, ge=5.0, le=60.0)
 
+    # Local SQLite database persistence configuration (Phase 6 Stage 3)
+    data_dir: str | None = Field(default=None, validation_alias="SAARTHI_DATA_DIR")
+    db_path_override: str | None = Field(default=None, validation_alias="SAARTHI_DB_PATH")
+    allow_db_path_override: bool = Field(
+        default=False,
+        validation_alias="SAARTHI_ALLOW_DB_PATH_OVERRIDE",
+    )
+    db_queue_maxsize: int = Field(default=128, ge=16, le=2048)
+
     def resolved_auth_token(self) -> str | None:
         """Return the configured runtime session token without exposing SecretStr."""
         token = self.auth_token or self.legacy_auth_token

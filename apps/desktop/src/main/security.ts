@@ -1,4 +1,5 @@
 import type { WebPreferences } from 'electron';
+import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type {
@@ -535,4 +536,49 @@ export function validateVoiceSynthesizePayload(raw: unknown): VoiceSynthesizePay
     languageHint,
     speed,
   };
+}
+
+/**
+ * Validates Main-owned SAARTHI_DATA_DIR strictly before passing it to Python.
+ * Rejects relative paths, null bytes, traversal segments ('..'), OS system folders, and symlinks.
+ */
+export function validateAndResolveDataDir(rawDir: string): string {
+  const trimmed = rawDir.trim();
+  if (!trimmed || trimmed.includes('\0')) {
+    throw new Error('SAARTHI_DATA_DIR must be a non-empty valid path.');
+  }
+  const normalizedSegments = trimmed.replace(/\//g, '\\').split('\\').filter(Boolean);
+  if (normalizedSegments.includes('..')) {
+    throw new Error('SAARTHI_DATA_DIR must not contain path traversal segments.');
+  }
+  if (!path.isAbsolute(trimmed)) {
+    throw new Error('SAARTHI_DATA_DIR must be an absolute directory path.');
+  }
+  const parsedRoot = path.parse(path.resolve(trimmed)).root;
+  if (path.resolve(trimmed).toLowerCase() === parsedRoot.toLowerCase()) {
+    throw new Error('SAARTHI_DATA_DIR cannot be a filesystem root directory.');
+  }
+  const lower = path.resolve(trimmed).toLowerCase();
+  if (
+    (lower.includes('\\windows') ||
+      lower.includes('\\program files') ||
+      lower.includes('\\programdata')) &&
+    !lower.includes('temp')
+  ) {
+    throw new Error('SAARTHI_DATA_DIR cannot target a protected Windows system directory.');
+  }
+  if (fs.existsSync(trimmed)) {
+    const stat = fs.lstatSync(trimmed);
+    if (stat.isSymbolicLink() || !stat.isDirectory()) {
+      throw new Error('SAARTHI_DATA_DIR must reference a real directory, not a symlink or file.');
+    }
+    const resolvedInput = path.resolve(trimmed);
+    const realTarget = fs.realpathSync(trimmed);
+    if (resolvedInput.toLowerCase() !== realTarget.toLowerCase()) {
+      throw new Error('SAARTHI_DATA_DIR path must not traverse Windows junctions or symlinks.');
+    }
+  } else {
+    fs.mkdirSync(trimmed, { recursive: true });
+  }
+  return fs.realpathSync(trimmed);
 }

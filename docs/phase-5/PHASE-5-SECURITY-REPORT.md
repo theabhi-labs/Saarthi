@@ -13,6 +13,8 @@
 - Tracked files contain zero credentials (`scripts/validate_repo.py` passed).
 - `.env` files are strictly gitignored; `.env.example` holds placeholder metadata only.
 - Previously exposed Phase 4 credential rotation remains tracked with owner confirmation (`GEMINI_API_KEY` loaded solely by local ignored backend `.env`).
+- Verified zero `.env`, `.wav`, `.mp3`, `.sqlite`, or `.db` files tracked in Git (`git ls-files`) on commit `250dd490799f4fdb88f1248bab2d05dff28802f4` and confirmed remote CI secret-free hygiene passed in GitHub Actions run [`49745347788`](https://github.com/theabhi-labs/Saarthi/actions/runs/49745347788).
+- Note: Interactive physical microphone permission dialog & OS hardware denial UX during a live `.\scripts\dev.ps1` GUI run remain pending human interactive verification (verified fail-closed in Electron Main unit tests).
 
 ---
 

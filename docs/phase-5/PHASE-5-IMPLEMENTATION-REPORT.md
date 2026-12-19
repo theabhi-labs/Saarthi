@@ -7,8 +7,9 @@
 | **Date** | 2026-12-16 |
 | **Milestone** | Phase 5: Voice Intelligence System |
 | **Baseline Commit** | `8953df0` (`origin/main`, Windows CI run `49738838316` green) |
+| **Phase 5 Commit** | `250dd490799f4fdb88f1248bab2d05dff28802f4` (`origin/main`, Windows CI run [`49745347788`](https://github.com/theabhi-labs/Saarthi/actions/runs/49745347788) `completed / success`) |
 | **Stage 2 Approval** | `1.1.0-stage2-corrected` |
-| **Phase 5 Status** | Implemented & Locally Verified (Live Hardware Mic Push-to-Talk Pending Interactive Manual Trial) |
+| **Final Audit Verdict** | **APPROVED WITH DOCUMENTED LIMITATIONS** (Live hardware physical mic interactive trial pending human session) |
 
 ---
 
@@ -58,18 +59,30 @@ When `language_hint="hi"` or `"auto"` text requiring Hindi fallback is synthesiz
 
 ## 4. Resource & Performance Measurements
 
-Measured directly on the Windows 10/11 target baseline (`electron` built bundle + supervised Python `uvicorn` sidecar):
+Measured directly on the Windows 11 target machine (`Microsoft Windows 11 Home Single Language 10.0.26300 64-bit`, `AMD Ryzen 5 5500U` 6C/12T, `5.85 GB` usable RAM):
 
-| Measurement Scenario | Electron Procs WS (Priv) | Python Sidecar Procs WS (Priv) | Combined Working Set | Notes vs Targets |
+### A. Full Application (`electron .` / `dev.ps1` Supervised Tree)
+| Stage | Electron Procs WS (Priv) | Python Sidecar Procs WS (Priv) | Combined Working Set | Notes vs Targets |
 | :--- | :--- | :--- | :--- | :--- |
-| **Startup (`T+3s`, warm load)** | `385.4 MB` (`459.8 MB`) | `72.1 MB` (`54.4 MB`) | **`457.5 MB`** | Within `500 MB` hard ceiling (`T+3s` initial Chromium startup peak). |
-| **Idle Warm (`T+8s`, voices enumerated)** | `360.0 MB` (`356.8 MB`) | `72.1 MB` (`54.4 MB`) | **`432.1 MB`** (`411.1 MB` priv) | Within `500 MB` hard ceiling; `+32.1 MB` above Phase 1 `400 MB` aspirational Chromium idle target (matching Phase 4 baseline). |
-| **Sidecar PyWinRT Delta (Isolated)** | — | `77.2 MB` -> `78.5 MB` | **`+1.3 MB` WinRT delta** | Measured before vs after `list_voices()` + real Windows OneCore `synthesize()` WAV generation. |
-| **Post-Exit Process Cleanup** | `0` procs | `0` procs | **`0` orphan processes** | Verified `CloseMainWindow()` exited cleanly with zero remaining child Electron/Python processes and `0` `.wav` files created in repo. |
+| **Startup (`T+3s`, built app)** | `385.4 MB` (`459.8 MB`) | `72.1 MB` (`54.4 MB`) | **`457.5 MB`** | Within `500 MB` hard ceiling during initial Chromium startup. |
+| **Warm Idle (`T+8s`, voices enumerated)** | `360.0 MB` (`356.8 MB`) | `72.1 MB` (`54.4 MB`) | **`432.1 MB`** (`411.1 MB` priv) | `+32.1 MB` above `400 MB` aspirational target during Chromium shader/JIT warmup; within `500 MB` ceiling. |
+| **Settled Idle (`~4m`, `dev.ps1` breakdown)** | `260.5 MB` (`207.6 MB`) *(main `78.5`, gpu `68.6`, renderer `69.2`, utility `44.2`)* | `22.4 MB` (`54.0 MB`) | **`282.9 MB`** (`261.6 MB` priv) | Settles well below both `400 MB` target and `500 MB` ceiling once Windows trims idle Chromium/Python pages *(excludes Vite dev watcher)*. |
+| **Post-Exit Process Cleanup (`dev.ps1` + built)** | `0` procs | `0` procs | **`0` orphans** | `CloseMainWindow()` exited with code `0`, `0` remaining processes, `0` `.wav` files in repo. |
 
-Observed live cloud/local voice timings:
+### B. Isolated FastAPI Sidecar Stages (`127.0.0.1` `uvicorn` Process Tree)
+| Stage | Python Tree WS | Python Tree Private Bytes | Notes |
+| :--- | :--- | :--- | :--- |
+| **Sidecar Startup** | `77.0 MB` | `54.1 MB` | FastAPI + Pydantic + `google-genai` before WinRT import |
+| **Warm Voice Enumeration (`/voice/voices`)** | `86.6 MB` | `57.4 MB` | PyWinRT loads 5 Windows OneCore voices (`+9.6 MB` first-load; `+1.3 MB` in warm run) |
+| **STT Request Stage (`/voice/transcribe`)** | `98.4 MB` | `62.8 MB` | Live request processed (`~1.5s` 16 kHz mono WAV; upper mic capture bound capped at `<= 2 MiB` / `45s`) |
+| **TTS Synthesis Stage (`/voice/synthesize`)** | `106.6 MB` | `67.3 MB` | Real Windows OneCore WAV synthesis (`173,632` B base64 returned) |
+
+**400 MB Aspirational Target Investigation:**
+The `+32.1 MB` overrun immediately at `T+8s` (`432.1 MB`) comes from multi-process Chromium startup (`renderer`, `gpu-process`, sandbox `utility`, `browser-main` = `360.0 MB`), not PyWinRT (`1.3–9.6 MB`) or FastAPI. After Windows working-set trimming at settled idle, combined working set drops to **`282.9 MB`** (`261.6 MB` private), meeting the `400 MB` target without weakening `sandbox: true`, `contextIsolation: true`, or voice capabilities.
+
+Observed live cloud/local voice timings & error behavior:
 - **Windows OneCore TTS (3.6–4.0s phrase):** `0.12s – 0.18s` local WAV generation.
-- **Gemini Live Network STT (`gemini-3.5-flash-lite`, ~115–127 KB 16 kHz WAV):** `15.99s – 16.53s` over test network (handled inside `voice_request_timeout_seconds = 25.0s` backend / `30.0s` Main bridge timeout, with clear `"Transcribing..."` and cancel controls).
+- **Gemini Cloud STT (`gemini-3.5-flash-lite`, ~115–127 KB 16 kHz WAV):** `15.99s – 16.53s` when model available; under transient Gemini `503 UNAVAILABLE` overload (`3.89s`), `GeminiSTTProvider` returned retryable `PROVIDER_UNAVAILABLE` safely without secret leakage.
 
 ---
 

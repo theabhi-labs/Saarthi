@@ -143,6 +143,7 @@ if (!singleInstanceLock) {
     sidecarSupervisor = new SidecarSupervisor({
       isPackaged: app.isPackaged,
       resourcesPath: process.resourcesPath,
+      dataDir: path.join(app.getPath('userData'), 'data'),
       beforeStop: () => {
         voicePermissions?.revokeLease();
         voiceBridge?.cancelAll();
