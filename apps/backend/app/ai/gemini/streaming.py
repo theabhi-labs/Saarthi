@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import random
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import Protocol
 
 from google.genai import errors as genai_errors
@@ -149,6 +149,7 @@ async def stream_gemini_response(
     max_retries: int,
     timeout_seconds: float,
     cancel_event: asyncio.Event | None = None,
+    dispatch_guard: Callable[[], bool] | None = None,
 ) -> AsyncIterator[StreamEvent]:
     """Stream Gemini chunks with bounded pre-first-token retry and cancellation checks."""
     attempt = 0
@@ -156,10 +157,12 @@ async def stream_gemini_response(
     overall_deadline = loop.time() + timeout_seconds
 
     while True:
-        if cancel_event is not None and cancel_event.is_set():
+        if (cancel_event is not None and cancel_event.is_set()) or (
+            dispatch_guard is not None and not dispatch_guard()
+        ):
             raise AIProviderError(
                 code=AIErrorCode.REQUEST_CANCELLED,
-                safe_message="Generation cancelled by user.",
+                safe_message="Generation cancelled by user or session mode transition.",
                 http_status=499,
                 retryable=False,
             )
@@ -185,10 +188,12 @@ async def stream_gemini_response(
                     config=config,
                 )
                 async for chunk in response_stream:
-                    if cancel_event is not None and cancel_event.is_set():
+                    if (cancel_event is not None and cancel_event.is_set()) or (
+                        dispatch_guard is not None and not dispatch_guard()
+                    ):
                         raise AIProviderError(
                             code=AIErrorCode.REQUEST_CANCELLED,
-                            safe_message="Generation cancelled by user.",
+                            safe_message="Generation cancelled by user or session mode transition.",
                             http_status=499,
                             retryable=False,
                         )
@@ -217,6 +222,15 @@ async def stream_gemini_response(
             )
             return
         except Exception as exc:
+            if (cancel_event is not None and cancel_event.is_set()) or (
+                dispatch_guard is not None and not dispatch_guard()
+            ):
+                raise AIProviderError(
+                    code=AIErrorCode.REQUEST_CANCELLED,
+                    safe_message="Generation cancelled by user or session mode transition.",
+                    http_status=499,
+                    retryable=False,
+                ) from exc
             mapped = map_gemini_exception(exc)
             # Never retry rate limits, cancellations, client errors, or mid-stream failures
             can_retry = (
@@ -238,3 +252,12 @@ async def stream_gemini_response(
                 raise mapped from exc
             attempt += 1
             await asyncio.sleep(backoff)
+            if (cancel_event is not None and cancel_event.is_set()) or (
+                dispatch_guard is not None and not dispatch_guard()
+            ):
+                raise AIProviderError(
+                    code=AIErrorCode.REQUEST_CANCELLED,
+                    safe_message="Retry aborted due to cancellation or session mode transition.",
+                    http_status=499,
+                    retryable=False,
+                ) from exc

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, field_validator
 
 ChatRole = Literal["user", "assistant"]
 
@@ -36,6 +36,7 @@ class ChatGenerationRequest(BaseModel):
     history: list[ConversationTurnMessage] = Field(default_factory=list, max_length=40)
     model: str | None = Field(default=None, min_length=3, max_length=80)
     temperature: float | None = Field(default=None, ge=0.0, le=2.0)
+    use_memory: StrictBool = True
 
     @field_validator("message")
     @classmethod
@@ -54,6 +55,20 @@ class UsageMetadata(BaseModel):
     total_tokens: int | None = None
 
 
+class StreamCitationItem(BaseModel):
+    """Sanitized opaque memory citation exposed to Renderer (never includes memory_id or text)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    schema_version: Literal[1] = 1
+    citation_id: str = Field(min_length=4, max_length=64, pattern=r"^[A-Za-z0-9_-]+$")
+    order_index: int = Field(ge=0, le=4)
+    category: str = Field(min_length=1, max_length=32)
+    label: str = Field(min_length=1, max_length=32)
+    updated_at: str = Field(min_length=1, max_length=64)
+    pinned: bool
+
+
 class ChatGenerationResponse(BaseModel):
     """Non-streaming AI response envelope."""
 
@@ -63,6 +78,8 @@ class ChatGenerationResponse(BaseModel):
     model: str
     usage: UsageMetadata | None = None
     finish_reason: str = "stop"
+    attribution_mode: Literal["context_provided"] | None = None
+    citations: list[StreamCitationItem] = Field(default_factory=list, max_length=5)
 
 
 class StreamDeltaEvent(BaseModel):
@@ -71,6 +88,16 @@ class StreamDeltaEvent(BaseModel):
     event_type: Literal["delta"] = "delta"
     request_id: str
     delta: str
+
+
+class StreamCitationsEvent(BaseModel):
+    """SSE event emitted once after delta streaming and immediately before complete."""
+
+    event_type: Literal["citations"] = "citations"
+    request_id: str
+    schema_version: Literal[1] = 1
+    attribution_mode: Literal["context_provided"] = "context_provided"
+    citations: list[StreamCitationItem] = Field(min_length=1, max_length=5)
 
 
 class StreamCompleteEvent(BaseModel):
@@ -94,7 +121,7 @@ class StreamErrorEvent(BaseModel):
     retryable: bool
 
 
-StreamEvent = StreamDeltaEvent | StreamCompleteEvent | StreamErrorEvent
+StreamEvent = StreamDeltaEvent | StreamCitationsEvent | StreamCompleteEvent | StreamErrorEvent
 
 
 class AIProviderStatus(BaseModel):

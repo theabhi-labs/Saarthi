@@ -25,6 +25,8 @@ from app.memory.schemas import (
     MemorySearchHit,
     MemorySearchRequest,
     MemorySearchResponse,
+    MemorySettingsResponse,
+    MemorySettingsUpdateRequest,
     MemoryUpdateRequest,
 )
 from app.memory.service import MemoryService
@@ -47,6 +49,8 @@ __all__ = [
     "MemorySensitiveRejectedError",
     "MemoryService",
     "MemoryServiceError",
+    "MemorySettingsResponse",
+    "MemorySettingsUpdateRequest",
     "MemoryUpdateRequest",
     "MemoryValidationError",
     "build_normalized_keywords",

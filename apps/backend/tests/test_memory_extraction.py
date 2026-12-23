@@ -392,6 +392,8 @@ def test_consent_policies_incognito_and_auto_save_restrictions(tmp_path: Path) -
             assert r_inc.json()["status"] == "skipped_incognito"
         assert provider_calls == 0
 
+        assert reg.end_incognito_session(incog_ctx.session_id) is True
+
         # 2. Memory disabled -> skipped, 0 Gemini calls
         asyncio.run(svc.set_retention_policy(MemoryRetentionPolicy(memory_enabled=False)))
         r_dis = client.post(

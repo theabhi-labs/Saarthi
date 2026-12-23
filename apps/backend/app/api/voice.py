@@ -9,6 +9,7 @@ import time
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 
 from app.ai.exceptions import AIErrorCode, AIProviderError
+from app.core.lifecycle import ActiveOperationTracker, TrackedOperation
 from app.core.security import verify_bearer_auth, verify_loopback_host
 from app.voice.audio_validation import VoiceAudioValidationError, decode_and_validate_wav
 from app.voice.sanitizer import sanitize_for_speech
@@ -42,6 +43,10 @@ def _get_tts_provider(request: Request) -> TTSProvider:
 
 def _get_active_voice_sessions(request: Request) -> dict[str, asyncio.Event]:
     return request.app.state.active_voice_sessions  # type: ignore[no-any-return]
+
+
+def _get_operation_tracker(request: Request) -> ActiveOperationTracker | None:
+    return getattr(request.app.state, "active_operations", None)
 
 
 def _ensure_accepting_voice(request: Request, session_id: str) -> None:
@@ -99,6 +104,16 @@ async def transcribe_voice_clip(
     stt = _get_stt_provider(http_request)
     cancel_event = asyncio.Event()
     active_sessions[payload.session_id] = cancel_event
+    tracker = _get_operation_tracker(http_request)
+    op: TrackedOperation | None = (
+        tracker.register(
+            op_id=f"voice_stt:{payload.session_id}",
+            kind="voice_stt",
+            cancel_event=cancel_event,
+        )
+        if tracker is not None
+        else None
+    )
     started = time.perf_counter()
 
     try:
@@ -135,7 +150,10 @@ async def transcribe_voice_clip(
             },
         ) from exc
     finally:
-        active_sessions.pop(payload.session_id, None)
+        if tracker is not None:
+            tracker.finish(op)
+        if active_sessions.get(payload.session_id) is cancel_event:
+            active_sessions.pop(payload.session_id, None)
 
 
 @router.post("/synthesize", response_model=VoiceSynthesizeResponse)
@@ -170,6 +188,16 @@ async def synthesize_voice_chunk(
     tts = _get_tts_provider(http_request)
     cancel_event = asyncio.Event()
     active_sessions[cancel_key] = cancel_event
+    tracker = _get_operation_tracker(http_request)
+    op: TrackedOperation | None = (
+        tracker.register(
+            op_id=f"voice_tts:{cancel_key}",
+            kind="voice_tts",
+            cancel_event=cancel_event,
+        )
+        if tracker is not None
+        else None
+    )
     sanitized_request = VoiceSynthesizeRequest(
         session_id=payload.session_id,
         text=cleaned_text[:300],
@@ -191,7 +219,10 @@ async def synthesize_voice_chunk(
             },
         ) from exc
     finally:
-        active_sessions.pop(cancel_key, None)
+        if tracker is not None:
+            tracker.finish(op)
+        if active_sessions.get(cancel_key) is cancel_event:
+            active_sessions.pop(cancel_key, None)
 
 
 @router.post("/{session_id}/cancel", response_model=VoiceCancelResponse)

@@ -741,6 +741,8 @@ def test_auth_incognito_policy_and_source_fk_enforcement(tmp_path: Path) -> None
             == 403
         )
 
+        assert reg.end_incognito_session(incog_ctx.session_id) is True
+
         # Disabled memory policy enforces deny cleanly
         svc: MemoryService = app.state.memory_service
         asyncio.run(svc.set_retention_policy(MemoryRetentionPolicy(memory_enabled=False)))

@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -14,10 +14,28 @@ from typing import TypeVar
 from app.storage.db_worker import DbWorker
 from app.storage.exceptions import ApprovalAlreadyUsedStorageError, StorageError
 from app.storage.fts_safety import build_safe_fts5_match_query
-from app.storage.incognito import IncognitoSessionRegistry, TrustedSessionContext
+from app.storage.incognito import (
+    IncognitoSessionRegistry,
+    PersistentOperationLease,
+    SessionModeSnapshot,
+    TrustedSessionContext,
+)
 from app.storage.secret_guard import assert_no_secrets
 
 _T = TypeVar("_T")
+REINDEX_STATE_KEY = "memory_keyword_reindex_state"
+
+
+@dataclass(frozen=True)
+class ReindexBatchOutcome:
+    """Result of one atomic BEGIN IMMEDIATE legacy keyword re-index batch."""
+
+    scanned_rows: int
+    updated_rows: int
+    next_cursor_id: str
+    completed: bool
+    fts_repaired: bool
+    processed_total: int
 
 
 @dataclass(frozen=True)
@@ -30,6 +48,16 @@ class ApprovalConsumeRecord:
     payload_hash: str
     session_id: str
     expires_at_iso: str
+
+
+@dataclass(frozen=True)
+class CitationFreshnessRow:
+    """Bounded primary-key freshness metadata for chat citations (no memory text)."""
+
+    memory_id: str
+    category: str
+    updated_at: str
+    pinned: bool
 
 
 class _NothingModifiedRollback(Exception):
@@ -389,24 +417,42 @@ class StorageRepository:
         category: str,
         content: str,
     ) -> MemoryRecord | None:
+        """
+        Check active non-expired memories in `category` for lexical duplicates using the
+        (status, is_pinned, category) composite index without 17-column fetches or sorting.
+        """
         normalized_target = " ".join(content.lower().split())
+        norm_len = len(normalized_target)
         now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
         rows = conn.execute(
-            f"""
-            SELECT {_MEMORY_SELECT_COLUMNS}
+            """
+            SELECT id, content
             FROM memory_items
-            WHERE category = ?
-              AND status = 'active'
+            WHERE status = 'active'
+              AND is_pinned IN (0, 1)
+              AND category = ?
               AND (expires_at IS NULL OR julianday(expires_at) > julianday(?))
-            ORDER BY updated_at DESC
-            LIMIT 200
             """,
             (category, now_iso),
         ).fetchall()
+        matched_id: str | None = None
         for r in rows:
-            if " ".join(str(r[2]).lower().split()) == normalized_target:
-                return _row_to_memory(r)
-        return None
+            raw_content = str(r[1])
+            if raw_content == content:
+                matched_id = str(r[0])
+                break
+            if raw_content.isascii() and len(raw_content) < norm_len:
+                continue
+            if " ".join(raw_content.lower().split()) == normalized_target:
+                matched_id = str(r[0])
+                break
+        if matched_id is None:
+            return None
+        full_row = conn.execute(
+            f"SELECT {_MEMORY_SELECT_COLUMNS} FROM memory_items WHERE id = ?",
+            (matched_id,),
+        ).fetchone()
+        return _row_to_memory(full_row) if full_row else None
 
     async def find_duplicate_memory(self, *, category: str, content: str) -> MemoryRecord | None:
         def _op(conn: sqlite3.Connection) -> MemoryRecord | None:
@@ -432,7 +478,9 @@ class StorageRepository:
         trusted_context: TrustedSessionContext | None = None,
         claimed_incognito: bool = False,
         approval: ApprovalConsumeRecord | None = None,
+        pre_approval_tx_guard: Callable[[sqlite3.Connection], None] | None = None,
         in_tx_guard: Callable[[sqlite3.Connection], None] | None = None,
+        commit_lease: PersistentOperationLease | None = None,
     ) -> MemoryRecord:
         self._guard_session(
             trusted_context=trusted_context,
@@ -444,62 +492,75 @@ class StorageRepository:
         entities_json = json.dumps(entities or [])
         now = datetime.now(UTC).isoformat()
 
-        def _op(conn: sqlite3.Connection) -> MemoryRecord:
-            if approval is not None:
-                _consume_approval_in_tx(conn, approval)
-            if in_tx_guard is not None:
-                in_tx_guard(conn)
-            conn.execute(
-                """
-                INSERT INTO memory_items (
-                    id, category, content, keywords_normalized, entities_json,
-                    source_conversation_id, source_message_id, is_pinned, confidence,
-                    sensitivity, status, approval_source, superseded_by, expires_at,
-                    created_at, updated_at, last_recalled_at
-                )
-                VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active',
-                    ?, NULL, ?, ?, ?, NULL
-                )
-                """,
-                (
-                    mid,
-                    category,
-                    content,
-                    keywords_normalized,
-                    entities_json,
-                    source_conversation_id,
-                    source_message_id,
-                    1 if is_pinned else 0,
-                    confidence,
-                    sensitivity,
-                    approval_source,
-                    expires_at,
-                    now,
-                    now,
-                ),
-            )
-            return MemoryRecord(
-                id=mid,
-                category=category,
-                content=content,
-                keywords_normalized=keywords_normalized,
-                entities_json=entities_json,
-                source_conversation_id=source_conversation_id,
-                is_pinned=is_pinned,
-                confidence=confidence,
-                status="active",
-                created_at=now,
-                updated_at=now,
-                source_message_id=source_message_id,
-                sensitivity=sensitivity,
-                approval_source=approval_source,
-                superseded_by=None,
-                expires_at=expires_at,
-                last_recalled_at=None,
-            )
+        ticket = await self._incognito.acquire_memory_mutation_gate_async(
+            destructive=False,
+            exclude_lease=commit_lease,
+        )
+        try:
 
-        return await self._execute_mutation_tx(_op)
+            def _op(conn: sqlite3.Connection) -> MemoryRecord:
+                if commit_lease is not None:
+                    self._incognito.assert_persistent_lease_valid(commit_lease)
+                if pre_approval_tx_guard is not None:
+                    pre_approval_tx_guard(conn)
+                if approval is not None:
+                    _consume_approval_in_tx(conn, approval)
+                if in_tx_guard is not None:
+                    in_tx_guard(conn)
+                conn.execute(
+                    """
+                    INSERT INTO memory_items (
+                        id, category, content, keywords_normalized, entities_json,
+                        source_conversation_id, source_message_id, is_pinned, confidence,
+                        sensitivity, status, approval_source, superseded_by, expires_at,
+                        created_at, updated_at, last_recalled_at
+                    )
+                    VALUES (
+                        ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'active',
+                        ?, NULL, ?, ?, ?, NULL
+                    )
+                    """,
+                    (
+                        mid,
+                        category,
+                        content,
+                        keywords_normalized,
+                        entities_json,
+                        source_conversation_id,
+                        source_message_id,
+                        1 if is_pinned else 0,
+                        confidence,
+                        sensitivity,
+                        approval_source,
+                        expires_at,
+                        now,
+                        now,
+                    ),
+                )
+                self._incognito.bump_mutation_version(destructive=False)
+                return MemoryRecord(
+                    id=mid,
+                    category=category,
+                    content=content,
+                    keywords_normalized=keywords_normalized,
+                    entities_json=entities_json,
+                    source_conversation_id=source_conversation_id,
+                    is_pinned=is_pinned,
+                    confidence=confidence,
+                    status="active",
+                    created_at=now,
+                    updated_at=now,
+                    source_message_id=source_message_id,
+                    sensitivity=sensitivity,
+                    approval_source=approval_source,
+                    superseded_by=None,
+                    expires_at=expires_at,
+                    last_recalled_at=None,
+                )
+
+            return await self._execute_mutation_tx(_op)
+        finally:
+            self._incognito.release_memory_mutation_gate(ticket)
 
     async def list_memories(
         self,
@@ -586,75 +647,86 @@ class StorageRepository:
         now = datetime.now(UTC).isoformat()
         now_cmp = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
 
-        def _op(conn: sqlite3.Connection) -> MemoryRecord:
-            if approval is not None:
-                _consume_approval_in_tx(conn, approval)
+        ticket = await self._incognito.acquire_memory_mutation_gate_async(destructive=True)
+        try:
 
-            if exclude_expired:
-                existing_row = conn.execute(
-                    f"""
-                    SELECT {_MEMORY_SELECT_COLUMNS}
-                    FROM memory_items
-                    WHERE id = ? AND (expires_at IS NULL OR julianday(expires_at) > julianday(?))
+            def _op(conn: sqlite3.Connection) -> MemoryRecord:
+                if approval is not None:
+                    _consume_approval_in_tx(conn, approval)
+
+                if exclude_expired:
+                    existing_row = conn.execute(
+                        f"""
+                        SELECT {_MEMORY_SELECT_COLUMNS}
+                        FROM memory_items
+                        WHERE id = ?
+                          AND (expires_at IS NULL OR julianday(expires_at) > julianday(?))
+                        """,
+                        (memory_id, now_cmp),
+                    ).fetchone()
+                else:
+                    existing_row = conn.execute(
+                        f"SELECT {_MEMORY_SELECT_COLUMNS} FROM memory_items WHERE id = ?",
+                        (memory_id,),
+                    ).fetchone()
+
+                if not existing_row:
+                    raise _NothingModifiedRollback()
+
+                existing = _row_to_memory(existing_row)
+                resolved_kw = keywords_normalized
+                resolved_sens = sensitivity
+                if resolve_in_tx is not None:
+                    resolved_kw, resolved_sens = resolve_in_tx(conn, existing)
+
+                next_category = category if category is not None else existing.category
+                next_content = content if content is not None else existing.content
+                next_kw = resolved_kw if resolved_kw is not None else existing.keywords_normalized
+                next_entities = (
+                    json.dumps(entities) if entities is not None else existing.entities_json
+                )
+                next_pinned = is_pinned if is_pinned is not None else existing.is_pinned
+                next_sensitivity = (
+                    resolved_sens if resolved_sens is not None else existing.sensitivity
+                )
+                next_status = status if status is not None else existing.status
+                next_expires = expires_at if update_expires_at else existing.expires_at
+
+                conn.execute(
+                    """
+                    UPDATE memory_items
+                    SET category = ?, content = ?, keywords_normalized = ?, entities_json = ?,
+                        is_pinned = ?, sensitivity = ?, status = ?, expires_at = ?, updated_at = ?
+                    WHERE id = ?
                     """,
-                    (memory_id, now_cmp),
-                ).fetchone()
-            else:
-                existing_row = conn.execute(
+                    (
+                        next_category,
+                        next_content,
+                        next_kw,
+                        next_entities,
+                        1 if next_pinned else 0,
+                        next_sensitivity,
+                        next_status,
+                        next_expires,
+                        now,
+                        memory_id,
+                    ),
+                )
+                row = conn.execute(
                     f"SELECT {_MEMORY_SELECT_COLUMNS} FROM memory_items WHERE id = ?",
                     (memory_id,),
                 ).fetchone()
+                if not row:
+                    raise _NothingModifiedRollback()
+                self._incognito.bump_mutation_version(destructive=True)
+                return _row_to_memory(row)
 
-            if not existing_row:
-                raise _NothingModifiedRollback()
-
-            existing = _row_to_memory(existing_row)
-            resolved_kw = keywords_normalized
-            resolved_sens = sensitivity
-            if resolve_in_tx is not None:
-                resolved_kw, resolved_sens = resolve_in_tx(conn, existing)
-
-            next_category = category if category is not None else existing.category
-            next_content = content if content is not None else existing.content
-            next_kw = resolved_kw if resolved_kw is not None else existing.keywords_normalized
-            next_entities = json.dumps(entities) if entities is not None else existing.entities_json
-            next_pinned = is_pinned if is_pinned is not None else existing.is_pinned
-            next_sensitivity = resolved_sens if resolved_sens is not None else existing.sensitivity
-            next_status = status if status is not None else existing.status
-            next_expires = expires_at if update_expires_at else existing.expires_at
-
-            conn.execute(
-                """
-                UPDATE memory_items
-                SET category = ?, content = ?, keywords_normalized = ?, entities_json = ?,
-                    is_pinned = ?, sensitivity = ?, status = ?, expires_at = ?, updated_at = ?
-                WHERE id = ?
-                """,
-                (
-                    next_category,
-                    next_content,
-                    next_kw,
-                    next_entities,
-                    1 if next_pinned else 0,
-                    next_sensitivity,
-                    next_status,
-                    next_expires,
-                    now,
-                    memory_id,
-                ),
-            )
-            row = conn.execute(
-                f"SELECT {_MEMORY_SELECT_COLUMNS} FROM memory_items WHERE id = ?",
-                (memory_id,),
-            ).fetchone()
-            if not row:
-                raise _NothingModifiedRollback()
-            return _row_to_memory(row)
-
-        try:
-            return await self._execute_mutation_tx(_op)
-        except _NothingModifiedRollback:
-            return None
+            try:
+                return await self._execute_mutation_tx(_op)
+            except _NothingModifiedRollback:
+                return None
+        finally:
+            self._incognito.release_memory_mutation_gate(ticket)
 
     async def delete_memory(
         self,
@@ -666,18 +738,24 @@ class StorageRepository:
     ) -> bool:
         self._guard_session(trusted_context=trusted_context, claimed_incognito=claimed_incognito)
 
-        def _op(conn: sqlite3.Connection) -> bool:
-            if approval is not None:
-                _consume_approval_in_tx(conn, approval)
-            cur = conn.execute("DELETE FROM memory_items WHERE id = ?", (memory_id,))
-            if cur.rowcount == 0:
-                raise _NothingModifiedRollback()
-            return True
-
+        ticket = await self._incognito.acquire_memory_mutation_gate_async(destructive=True)
         try:
-            return await self._execute_mutation_tx(_op)
-        except _NothingModifiedRollback:
-            return False
+
+            def _op(conn: sqlite3.Connection) -> bool:
+                if approval is not None:
+                    _consume_approval_in_tx(conn, approval)
+                cur = conn.execute("DELETE FROM memory_items WHERE id = ?", (memory_id,))
+                if cur.rowcount == 0:
+                    raise _NothingModifiedRollback()
+                self._incognito.bump_mutation_version(destructive=True)
+                return True
+
+            try:
+                return await self._execute_mutation_tx(_op)
+            except _NothingModifiedRollback:
+                return False
+        finally:
+            self._incognito.release_memory_mutation_gate(ticket)
 
     async def search_memories_fts(
         self,
@@ -701,6 +779,7 @@ class StorageRepository:
         *,
         category: str | None = None,
         status: str | None = "active",
+        sensitivity: str | None = None,
         limit: int = 10,
         trusted_context: TrustedSessionContext | None = None,
         claimed_incognito: bool = False,
@@ -722,6 +801,9 @@ class StorageRepository:
         if status is not None:
             clauses.append("m.status = ?")
             params.append(status)
+        if sensitivity is not None:
+            clauses.append("m.sensitivity = ?")
+            params.append(sensitivity)
         where_sql = " AND ".join(clauses)
 
         def _op(conn: sqlite3.Connection) -> list[tuple[MemoryRecord, float]]:
@@ -744,6 +826,115 @@ class StorageRepository:
             return out
 
         return await self._worker.execute(_op)
+
+    async def list_pinned_active_memories(
+        self,
+        *,
+        sensitivity: str = "normal",
+        limit: int = 10,
+        trusted_context: TrustedSessionContext | None = None,
+        claimed_incognito: bool = False,
+    ) -> list[MemoryRecord]:
+        """Fetch bounded active non-expired pinned candidates filtered by sensitivity."""
+        self._guard_session(trusted_context=trusted_context, claimed_incognito=claimed_incognito)
+        now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        capped_limit = max(1, min(limit, 10))
+
+        def _op(conn: sqlite3.Connection) -> list[MemoryRecord]:
+            rows = conn.execute(
+                f"""
+                SELECT {_MEMORY_SELECT_COLUMNS}
+                FROM memory_items
+                WHERE status = 'active'
+                  AND is_pinned = 1
+                  AND sensitivity = ?
+                  AND (expires_at IS NULL OR julianday(expires_at) > julianday(?))
+                ORDER BY updated_at DESC, id ASC
+                LIMIT ?
+                """,
+                (sensitivity, now_iso, capped_limit),
+            ).fetchall()
+            return [_row_to_memory(r) for r in rows]
+
+        return await self._worker.execute(_op)
+
+    async def revalidate_citations(
+        self,
+        candidate_items: Sequence[tuple[str, str, str]],
+        *,
+        lease: PersistentOperationLease,
+    ) -> dict[str, CitationFreshnessRow]:
+        """
+        Bounded primary-key freshness revalidation for candidate citations (max 5 IDs),
+        executed on DbWorker while holding an active `terminal_deliver` lease.
+        """
+        capped = list(candidate_items[:5])
+        if not capped:
+            return {}
+        unique_ids = list(dict.fromkeys(mid for mid, _cat, _upd in capped if mid))
+        if not unique_ids:
+            return {}
+        now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        placeholders = ", ".join("?" for _ in unique_ids)
+
+        def _op(conn: sqlite3.Connection) -> dict[str, CitationFreshnessRow]:
+            self._incognito.assert_persistent_lease_valid(lease)
+            rows = conn.execute(
+                f"""
+                SELECT id, category, updated_at, is_pinned
+                FROM memory_items
+                WHERE id IN ({placeholders})
+                  AND +status = 'active'
+                  AND sensitivity = 'normal'
+                  AND (expires_at IS NULL OR julianday(expires_at) > julianday(?))
+                """,
+                (*unique_ids, now_iso),
+            ).fetchall()
+            out: dict[str, CitationFreshnessRow] = {}
+            for row in rows:
+                mid = str(row[0])
+                out[mid] = CitationFreshnessRow(
+                    memory_id=mid,
+                    category=str(row[1]),
+                    updated_at=str(row[2]),
+                    pinned=bool(row[3]),
+                )
+            return out
+
+        return await self._worker.execute(_op)
+
+    async def touch_last_recalled_at(
+        self,
+        memory_ids: list[str],
+        *,
+        snapshot: SessionModeSnapshot | None = None,
+        trusted_context: TrustedSessionContext | None = None,
+        claimed_incognito: bool = False,
+    ) -> int:
+        """Update last_recalled_at asynchronously after prompt retrieval (non-Incognito only)."""
+        self._guard_session(trusted_context=trusted_context, claimed_incognito=claimed_incognito)
+        unique_ids = list(dict.fromkeys(mid for mid in memory_ids if mid))
+        if not unique_ids:
+            return 0
+        now_iso = datetime.now(UTC).isoformat()
+        placeholders = ", ".join("?" for _ in unique_ids)
+
+        def _op(conn: sqlite3.Connection) -> int:
+            if snapshot is not None:
+                self._incognito.assert_snapshot_valid_for_persistence(snapshot)
+                if not self._incognito.is_snapshot_policy_current(snapshot):
+                    return 0
+            cur = conn.execute(
+                f"""
+                UPDATE memory_items
+                SET last_recalled_at = ?
+                WHERE id IN ({placeholders}) AND status = 'active'
+                """,
+                (now_iso, *unique_ids),
+            )
+            return max(0, cur.rowcount)
+
+        return await self._execute_mutation_tx(_op)
 
     async def get_memory(
         self,
@@ -785,6 +976,64 @@ class StorageRepository:
 
         return await self._worker.execute(_op)
 
+    async def get_setting_with_lease(
+        self,
+        key: str,
+        *,
+        lease: PersistentOperationLease,
+    ) -> tuple[str, str] | None:
+        """
+        Read `(value_json, updated_at)` strictly after verifying an active Normal-mode
+        PersistentOperationLease on the DbWorker thread.
+        """
+
+        def _op(conn: sqlite3.Connection) -> tuple[str, str] | None:
+            self._incognito.assert_persistent_lease_valid(lease)
+            row = conn.execute(
+                "SELECT value_json, updated_at FROM user_settings WHERE key = ?",
+                (key,),
+            ).fetchone()
+            return (str(row[0]), str(row[1])) if row else None
+
+        return await self._worker.execute(_op)
+
+    async def update_setting_atomic_with_lease(
+        self,
+        key: str,
+        *,
+        lease: PersistentOperationLease,
+        merge_fn: Callable[[str | None], str],
+    ) -> tuple[str, str]:
+        """
+        Execute read-modify-write inside one BEGIN IMMEDIATE transaction after verifying
+        the active PersistentOperationLease and checking secret guards.
+        """
+
+        def _tx(conn: sqlite3.Connection) -> tuple[str, str]:
+            self._incognito.assert_persistent_lease_valid(lease)
+            row = conn.execute(
+                "SELECT value_json FROM user_settings WHERE key = ?",
+                (key,),
+            ).fetchone()
+            existing_raw = str(row[0]) if row else None
+            merged_json = merge_fn(existing_raw)
+            assert_no_secrets(key, merged_json)
+            updated_at = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+            conn.execute(
+                """
+                INSERT INTO user_settings (key, value_json, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET
+                    value_json = excluded.value_json,
+                    updated_at = excluded.updated_at
+                """,
+                (key, merged_json, updated_at),
+            )
+            self._incognito.bump_policy_version(lease)
+            return merged_json, updated_at
+
+        return await self._execute_mutation_tx(_tx)
+
     async def set_setting(self, key: str, value_json: str) -> None:
         assert_no_secrets(key, value_json)
         now = datetime.now(UTC).isoformat()
@@ -803,6 +1052,253 @@ class StorageRepository:
 
         await self._worker.execute_tx(_op)
 
+    async def get_reindex_checkpoint_raw(self) -> str | None:
+        """Read internal keyword re-index checkpoint JSON without mutating state."""
+        return await self.get_setting(REINDEX_STATE_KEY)
+
+    async def has_any_memory_items(self) -> bool:
+        """Return True iff at least one row exists in memory_items (O(1) PK check)."""
+
+        def _op(conn: sqlite3.Connection) -> bool:
+            return conn.execute("SELECT 1 FROM memory_items LIMIT 1").fetchone() is not None
+
+        return await self._worker.execute(_op)
+
+    async def repair_fts_with_lease(
+        self,
+        *,
+        lease: PersistentOperationLease,
+    ) -> bool:
+        """
+        Detect missing, orphan, duplicate, or corrupted FTS5 entries via `integrity-check`,
+        `memory_fts_docsize` rowset parity, and `fts5vocab` offset uniqueness. Repairs
+        idempotently via `rebuild` only when inconsistency is found.
+        """
+        if lease.operation_type != "memory_reindex":
+            raise StorageError("repair_fts_with_lease requires a valid memory_reindex lease.")
+
+        def _op(conn: sqlite3.Connection) -> bool:
+            self._incognito.assert_persistent_lease_valid(lease)
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                self._incognito.assert_persistent_lease_valid(lease)
+                needs_rebuild = False
+                try:
+                    conn.execute("INSERT INTO memory_fts(memory_fts) VALUES('integrity-check');")
+                except sqlite3.DatabaseError:
+                    needs_rebuild = True
+                if not needs_rebuild:
+                    missing = conn.execute(
+                        "SELECT 1 FROM memory_items m "
+                        "LEFT JOIN memory_fts_docsize d ON d.id = m.rowid "
+                        "WHERE d.id IS NULL LIMIT 1"
+                    ).fetchone()
+                    orphan = conn.execute(
+                        "SELECT 1 FROM memory_fts_docsize d "
+                        "LEFT JOIN memory_items m ON m.rowid = d.id "
+                        "WHERE m.rowid IS NULL LIMIT 1"
+                    ).fetchone()
+                    if missing is not None or orphan is not None:
+                        needs_rebuild = True
+                if not needs_rebuild:
+                    conn.execute(
+                        "CREATE VIRTUAL TABLE temp._saarthi_fts_audit "
+                        "USING fts5vocab('main', 'memory_fts', 'instance');"
+                    )
+                    try:
+                        dup = conn.execute(
+                            "SELECT 1 FROM temp._saarthi_fts_audit "
+                            "GROUP BY doc, col, offset HAVING COUNT(*) > 1 LIMIT 1"
+                        ).fetchone()
+                        if dup is not None:
+                            needs_rebuild = True
+                    finally:
+                        conn.execute("DROP TABLE IF EXISTS temp._saarthi_fts_audit;")
+                if needs_rebuild:
+                    conn.execute("INSERT INTO memory_fts(memory_fts) VALUES('rebuild');")
+                    conn.execute("INSERT INTO memory_fts(memory_fts) VALUES('integrity-check');")
+                conn.execute("COMMIT;")
+                return needs_rebuild
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+
+        return await self._worker.execute(_op)
+
+    async def run_reindex_batch_with_lease(
+        self,
+        *,
+        cursor_id: str,
+        batch_size: int,
+        target_version: int,
+        prior_processed_rows: int,
+        lease: PersistentOperationLease,
+        build_keywords_fn: Callable[[str, list[str]], str],
+        verify_fts_on_complete: bool = True,
+    ) -> ReindexBatchOutcome:
+        """
+        Execute one bounded, atomic BEGIN IMMEDIATE re-index batch across ALL memory_items
+        rows (`id > cursor_id ORDER BY id ASC LIMIT batch_size`), updating ONLY
+        `keywords_normalized` (syncing `memory_fts` via trg_memory_au) alongside checkpoint.
+        Detects missing docsize rows or pre-existing FTS keyword desync and rebuilds safely.
+        """
+        if lease.operation_type != "memory_reindex":
+            raise StorageError("Invalid lease operation_type for memory re-index batch.")
+        capped_batch = max(1, min(int(batch_size), 500))
+
+        def _extract_ascii_probe_token(raw_kw: str) -> str | None:
+            for part in raw_kw.replace("_", " ").split():
+                if len(part) >= 2 and part.isascii() and part.isalnum():
+                    return part.lower()
+            return None
+
+        def _op(conn: sqlite3.Connection) -> ReindexBatchOutcome:
+            self._incognito.assert_persistent_lease_valid(lease)
+            conn.execute("BEGIN IMMEDIATE;")
+            try:
+                self._incognito.assert_persistent_lease_valid(lease)
+                rows = conn.execute(
+                    """
+                    SELECT rowid, id, content, entities_json, keywords_normalized
+                    FROM memory_items
+                    WHERE id > ?
+                    ORDER BY id ASC
+                    LIMIT ?
+                    """,
+                    (cursor_id, capped_batch),
+                ).fetchall()
+
+                fts_repaired = False
+                if rows:
+                    rowids = [int(r[0]) for r in rows]
+                    ph = ", ".join("?" for _ in rowids)
+                    doc_cnt_row = conn.execute(
+                        f"SELECT COUNT(*) FROM memory_fts_docsize WHERE id IN ({ph})",
+                        tuple(rowids),
+                    ).fetchone()
+                    if not doc_cnt_row or int(doc_cnt_row[0]) != len(rowids):
+                        fts_repaired = True
+                    else:
+                        for rowid, _rid, _rc, _re, raw_old_kw in rows:
+                            probe = _extract_ascii_probe_token(str(raw_old_kw))
+                            if probe is not None:
+                                match_ok = conn.execute(
+                                    "SELECT 1 FROM memory_fts WHERE rowid = ? "
+                                    "AND memory_fts MATCH ?",
+                                    (int(rowid), f'keywords_normalized : "{probe}"'),
+                                ).fetchone()
+                                if match_ok is None:
+                                    fts_repaired = True
+                                    break
+
+                updates: list[tuple[str, str]] = []
+                for _rowid, rid, raw_content, raw_entities, raw_old_kw in rows:
+                    entities: list[str] = []
+                    if isinstance(raw_entities, str) and raw_entities:
+                        try:
+                            parsed = json.loads(raw_entities)
+                            if isinstance(parsed, list):
+                                entities = [str(item) for item in parsed]
+                        except ValueError:
+                            entities = []
+                    new_kw = build_keywords_fn(str(raw_content), entities)
+                    if new_kw != str(raw_old_kw):
+                        updates.append((new_kw, str(rid)))
+
+                if updates:
+                    try:
+                        conn.executemany(
+                            "UPDATE memory_items SET keywords_normalized = ? WHERE id = ?",
+                            updates,
+                        )
+                    except sqlite3.DatabaseError:
+                        conn.execute("INSERT INTO memory_fts(memory_fts) VALUES('rebuild');")
+                        conn.executemany(
+                            "UPDATE memory_items SET keywords_normalized = ? WHERE id = ?",
+                            updates,
+                        )
+                        fts_repaired = True
+
+                next_cursor = str(rows[-1][1]) if rows else cursor_id
+                if len(rows) < capped_batch:
+                    has_more = (
+                        conn.execute(
+                            "SELECT 1 FROM memory_items WHERE id > ? LIMIT 1",
+                            (next_cursor,),
+                        ).fetchone()
+                        is not None
+                    )
+                    completed = not has_more
+                else:
+                    completed = False
+
+                if fts_repaired:
+                    conn.execute("INSERT INTO memory_fts(memory_fts) VALUES('rebuild');")
+                    conn.execute("INSERT INTO memory_fts(memory_fts) VALUES('integrity-check');")
+                elif completed and verify_fts_on_complete:
+                    try:
+                        conn.execute(
+                            "INSERT INTO memory_fts(memory_fts) VALUES('integrity-check');"
+                        )
+                        missing = conn.execute(
+                            "SELECT 1 FROM memory_items m "
+                            "LEFT JOIN memory_fts_docsize d ON d.id = m.rowid "
+                            "WHERE d.id IS NULL LIMIT 1"
+                        ).fetchone()
+                        orphan = conn.execute(
+                            "SELECT 1 FROM memory_fts_docsize d "
+                            "LEFT JOIN memory_items m ON m.rowid = d.id "
+                            "WHERE m.rowid IS NULL LIMIT 1"
+                        ).fetchone()
+                        if missing is not None or orphan is not None:
+                            raise sqlite3.DatabaseError("FTS5 docsize parity mismatch.")
+                    except sqlite3.DatabaseError:
+                        conn.execute("INSERT INTO memory_fts(memory_fts) VALUES('rebuild');")
+                        conn.execute(
+                            "INSERT INTO memory_fts(memory_fts) VALUES('integrity-check');"
+                        )
+                        fts_repaired = True
+
+                processed_total = max(0, int(prior_processed_rows)) + len(rows)
+                persisted_cursor = "" if completed else next_cursor
+                now_iso = datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+                checkpoint_json = json.dumps(
+                    {
+                        "target_version": int(target_version),
+                        "completed": completed,
+                        "cursor_id": persisted_cursor,
+                        "processed_rows": processed_total,
+                        "updated_at": now_iso,
+                    },
+                    separators=(",", ":"),
+                )
+                conn.execute(
+                    """
+                    INSERT INTO user_settings (key, value_json, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET
+                        value_json = excluded.value_json,
+                        updated_at = excluded.updated_at
+                    """,
+                    (REINDEX_STATE_KEY, checkpoint_json, now_iso),
+                )
+                conn.execute("COMMIT;")
+                return ReindexBatchOutcome(
+                    scanned_rows=len(rows),
+                    updated_rows=len(updates),
+                    next_cursor_id=persisted_cursor,
+                    completed=completed,
+                    fts_repaired=fts_repaired,
+                    processed_total=processed_total,
+                )
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK;")
+                raise
+
+        return await self._worker.execute(_op)
+
     async def checkpoint_wal(self) -> None:
         """Flush WAL frames cleanly back into main database file."""
 
@@ -820,36 +1316,42 @@ class StorageRepository:
         """
         incognito_cleared = self._incognito.clear_all()
 
-        def _delete_tx(conn: sqlite3.Connection) -> dict[str, int]:
-            conn.execute("BEGIN IMMEDIATE;")
-            try:
-                msg_del = conn.execute("DELETE FROM messages").rowcount
-                mem_del = conn.execute("DELETE FROM memory_items").rowcount
-                conv_del = conn.execute("DELETE FROM conversations").rowcount
-                cfg_del = conn.execute("DELETE FROM user_settings").rowcount
-                conn.execute("COMMIT;")
-                return {
-                    "messages_deleted": max(0, msg_del),
-                    "memories_deleted": max(0, mem_del),
-                    "conversations_deleted": max(0, conv_del),
-                    "settings_deleted": max(0, cfg_del),
-                    "incognito_cleared": incognito_cleared,
-                }
-            except BaseException:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK;")
-                raise
+        ticket = await self._incognito.acquire_memory_mutation_gate_async(destructive=True)
+        try:
 
-        counts = await self._worker.execute(_delete_tx)
+            def _delete_tx(conn: sqlite3.Connection) -> dict[str, int]:
+                conn.execute("BEGIN IMMEDIATE;")
+                try:
+                    msg_del = conn.execute("DELETE FROM messages").rowcount
+                    mem_del = conn.execute("DELETE FROM memory_items").rowcount
+                    conv_del = conn.execute("DELETE FROM conversations").rowcount
+                    cfg_del = conn.execute("DELETE FROM user_settings").rowcount
+                    self._incognito.bump_mutation_version(destructive=True)
+                    conn.execute("COMMIT;")
+                    return {
+                        "messages_deleted": max(0, msg_del),
+                        "memories_deleted": max(0, mem_del),
+                        "conversations_deleted": max(0, conv_del),
+                        "settings_deleted": max(0, cfg_del),
+                        "incognito_cleared": incognito_cleared,
+                    }
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK;")
+                    raise
 
-        def _reclaim(conn: sqlite3.Connection) -> None:
-            if not self._worker.paths.is_memory:
-                conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-            conn.execute("VACUUM;")
-            if not self._worker.paths.is_memory:
-                conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+            counts = await self._worker.execute(_delete_tx)
 
-        await self._worker.execute(_reclaim)
+            def _reclaim(conn: sqlite3.Connection) -> None:
+                if not self._worker.paths.is_memory:
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+                conn.execute("VACUUM;")
+                if not self._worker.paths.is_memory:
+                    conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+
+            await self._worker.execute(_reclaim)
+        finally:
+            self._incognito.release_memory_mutation_gate(ticket)
 
         backups_removed = 0
         backups_dir: Path | None = self._worker.paths.backups_dir

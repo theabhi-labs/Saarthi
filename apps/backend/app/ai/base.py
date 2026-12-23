@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from abc import ABC, abstractmethod
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 
 from app.ai.schemas import (
     AIProviderStatus,
@@ -32,6 +32,9 @@ class AIProvider(ABC):
         self,
         request: ChatGenerationRequest,
         cancel_event: asyncio.Event | None = None,
+        *,
+        memory_context: str | None = None,
+        dispatch_guard: Callable[[], bool] | None = None,
     ) -> ChatGenerationResponse:
         """Generate a complete text response."""
 
@@ -40,6 +43,9 @@ class AIProvider(ABC):
         self,
         request: ChatGenerationRequest,
         cancel_event: asyncio.Event | None = None,
+        *,
+        memory_context: str | None = None,
+        dispatch_guard: Callable[[], bool] | None = None,
     ) -> AsyncIterator[StreamEvent]:
         """Yield incremental text deltas followed by a complete or error event."""
 

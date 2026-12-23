@@ -5,7 +5,14 @@ from __future__ import annotations
 import json
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    StrictBool,
+    field_validator,
+    model_validator,
+)
 
 from app.memory.normalizer import normalize_category_name
 from app.storage.repository import MemoryRecord
@@ -227,11 +234,53 @@ class MemoryRetentionPolicy(BaseModel):
     Conversation history consent/retention stays strictly separate from long-term memory.
     """
 
-    memory_enabled: bool = True
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    memory_enabled: StrictBool = True
     memory_capture_mode: MemoryCaptureMode = "ask"
     memory_retention_days: RetentionOption = "unlimited"
-    save_conversation_history: bool = True
+    save_conversation_history: StrictBool = True
     conversation_retention_days: RetentionOption = "90"
+
+
+class MemorySettingsResponse(BaseModel):
+    """Sanitized external representation of persistent memory settings."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    memory_enabled: StrictBool
+    memory_capture_mode: MemoryCaptureMode
+    memory_retention_days: RetentionOption
+    save_conversation_history: StrictBool
+    conversation_retention_days: RetentionOption
+    updated_at: str
+
+
+class MemorySettingsUpdateRequest(BaseModel):
+    """
+    Strict partial update payload for PATCH /api/v1/memories/settings.
+    Rejects unknown keys, type coercion ('true'/1 -> bool), explicit nulls, and empty {}.
+    """
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    memory_enabled: StrictBool | None = None
+    memory_capture_mode: MemoryCaptureMode | None = None
+    memory_retention_days: RetentionOption | None = None
+    save_conversation_history: StrictBool | None = None
+    conversation_retention_days: RetentionOption | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_empty_or_null_values(cls, data: object) -> object:
+        if not isinstance(data, dict):
+            raise ValueError("Settings update payload must be a JSON object.")
+        if not data:
+            raise ValueError("At least one memory setting field must be provided.")
+        for key, val in data.items():
+            if val is None:
+                raise ValueError(f"Setting '{key}' cannot be null.")
+        return data
 
 
 def memory_record_to_response(record: MemoryRecord) -> MemoryResponse:

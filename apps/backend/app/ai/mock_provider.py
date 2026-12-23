@@ -8,7 +8,7 @@ import re
 from collections.abc import AsyncIterator, Callable
 
 from app.ai.base import AIProvider
-from app.ai.context_policy import build_bounded_context
+from app.ai.context_policy import fit_memory_and_bounded_context
 from app.ai.exceptions import AIErrorCode, AIProviderError
 from app.ai.schemas import (
     AIProviderStatus,
@@ -60,12 +60,20 @@ class MockAIProvider(AIProvider):
         self,
         request: ChatGenerationRequest,
         cancel_event: asyncio.Event | None = None,
+        *,
+        memory_context: str | None = None,
+        dispatch_guard: Callable[[], bool] | None = None,
     ) -> ChatGenerationResponse:
         chunks: list[str] = []
         usage: UsageMetadata | None = None
         model = request.model or self._default_model
 
-        async for event in self.stream(request, cancel_event=cancel_event):
+        async for event in self.stream(
+            request,
+            cancel_event=cancel_event,
+            memory_context=memory_context,
+            dispatch_guard=dispatch_guard,
+        ):
             if isinstance(event, StreamDeltaEvent):
                 chunks.append(event.delta)
             elif isinstance(event, StreamCompleteEvent):
@@ -85,9 +93,13 @@ class MockAIProvider(AIProvider):
         self,
         request: ChatGenerationRequest,
         cancel_event: asyncio.Event | None = None,
+        *,
+        memory_context: str | None = None,
+        dispatch_guard: Callable[[], bool] | None = None,
     ) -> AsyncIterator[StreamEvent]:
-        bounded = build_bounded_context(
+        _fitted_memory, bounded = fit_memory_and_bounded_context(
             request,
+            memory_context=memory_context,
             max_history_turns=self._max_history_turns,
             max_context_chars=self._max_context_chars,
             max_message_chars=self._max_message_chars,
@@ -118,7 +130,9 @@ class MockAIProvider(AIProvider):
         words = reply_text.split(" ")
 
         for idx, word in enumerate(words):
-            if cancel_event is not None and cancel_event.is_set():
+            if (cancel_event is not None and cancel_event.is_set()) or (
+                dispatch_guard is not None and not dispatch_guard()
+            ):
                 raise AIProviderError(
                     code=AIErrorCode.REQUEST_CANCELLED,
                     safe_message="Generation cancelled by user.",

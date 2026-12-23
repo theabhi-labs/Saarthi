@@ -506,6 +506,9 @@ async def test_incognito_security_boundary_and_secret_rejection(tmp_path: Path) 
         with pytest.raises(StorageAccessDeniedError):
             await repo.create_conversation(title="Cross Registry", trusted_context=other_ctx)
 
+        # End Incognito before validating Normal-mode secret rejection
+        assert repo.incognito_registry.end_incognito_session(trusted_incog.session_id) is True
+
         # 4. Secret guard blocks API keys, tokens, JWTs, passwords, and private keys
         dummy_gemini_key = "AIza" + "SyB9xMockSecretKeyValue123456"
         dummy_sk = "sk-" + "projSecretKeyValue1234567890"

@@ -65,3 +65,17 @@ class MemoryConflictError(MemoryServiceError):
             message=message,
             http_status=409,
         )
+
+
+class MemoryPolicyUnavailableError(MemoryServiceError):
+    def __init__(
+        self,
+        message: str = "Persisted memory retention policy is corrupted or cannot be verified.",
+        *,
+        code: str = "MEMORY_POLICY_UNAVAILABLE",
+    ) -> None:
+        super().__init__(
+            code=code,
+            message=message,
+            http_status=503,
+        )

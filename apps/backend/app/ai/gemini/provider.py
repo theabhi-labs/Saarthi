@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from typing import Protocol, cast
 
 from google import genai
 from google.genai import types
 
 from app.ai.base import AIProvider
-from app.ai.context_policy import build_bounded_context
+from app.ai.context_policy import fit_memory_and_bounded_context
 from app.ai.exceptions import AIErrorCode, AIProviderError
 from app.ai.gemini.client import create_gemini_client
 from app.ai.gemini.models import (
@@ -117,13 +117,21 @@ class GeminiProvider(AIProvider):
         self,
         request: ChatGenerationRequest,
         cancel_event: asyncio.Event | None = None,
+        *,
+        memory_context: str | None = None,
+        dispatch_guard: Callable[[], bool] | None = None,
     ) -> ChatGenerationResponse:
         chunks: list[str] = []
         usage: UsageMetadata | None = None
         model = self._default_model
         finish_reason = "stop"
 
-        async for event in self.stream(request, cancel_event=cancel_event):
+        async for event in self.stream(
+            request,
+            cancel_event=cancel_event,
+            memory_context=memory_context,
+            dispatch_guard=dispatch_guard,
+        ):
             if isinstance(event, StreamDeltaEvent):
                 chunks.append(event.delta)
             elif isinstance(event, StreamCompleteEvent):
@@ -144,6 +152,9 @@ class GeminiProvider(AIProvider):
         self,
         request: ChatGenerationRequest,
         cancel_event: asyncio.Event | None = None,
+        *,
+        memory_context: str | None = None,
+        dispatch_guard: Callable[[], bool] | None = None,
     ) -> AsyncIterator[StreamEvent]:
         client = self._ensure_client()
 
@@ -157,14 +168,18 @@ class GeminiProvider(AIProvider):
                 retryable=False,
             ) from exc
 
-        bounded_turns = build_bounded_context(
+        fitted_memory, bounded_turns = fit_memory_and_bounded_context(
             request,
+            memory_context=memory_context,
             max_history_turns=self._max_history_turns,
             max_context_chars=self._max_context_chars,
             max_message_chars=self._max_message_chars,
         )
         contents = to_gemini_contents(bounded_turns)
-        config = build_generate_config(request.temperature)
+        config = build_generate_config(
+            request.temperature,
+            memory_context=fitted_memory,
+        )
         aio_models = cast(AsyncModelsClient, client.aio.models)
 
         async for event in stream_gemini_response(
@@ -176,6 +191,7 @@ class GeminiProvider(AIProvider):
             max_retries=self._max_retries,
             timeout_seconds=self._timeout_seconds,
             cancel_event=cancel_event,
+            dispatch_guard=dispatch_guard,
         ):
             yield event
 

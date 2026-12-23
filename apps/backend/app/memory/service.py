@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
+from collections.abc import Callable
+from datetime import UTC, datetime
 
 from app.memory.approval import (
     MemoryOperation,
@@ -20,6 +22,8 @@ from app.memory.exceptions import (
     MemoryAuthorizationError,
     MemoryDuplicateError,
     MemoryNotFoundError,
+    MemoryPolicyUnavailableError,
+    MemoryServiceError,
     MemoryValidationError,
 )
 from app.memory.normalizer import (
@@ -36,6 +40,8 @@ from app.memory.schemas import (
     MemorySearchHit,
     MemorySearchRequest,
     MemorySearchResponse,
+    MemorySettingsResponse,
+    MemorySettingsUpdateRequest,
     MemoryUpdateRequest,
     memory_record_to_response,
 )
@@ -43,11 +49,72 @@ from app.memory.sensitive_guard import validate_memory_content_safety
 from app.storage.exceptions import (
     ApprovalAlreadyUsedStorageError,
     StorageAccessDeniedError,
+    StorageBusyError,
 )
-from app.storage.incognito import TrustedSessionContext
+from app.storage.incognito import (
+    IncognitoSessionRegistry,
+    PersistentOperationLease,
+    TrustedSessionContext,
+)
 from app.storage.repository import ApprovalConsumeRecord, MemoryRecord, StorageRepository
 
 _POLICY_SETTINGS_KEY = "memory_retention_policy"
+
+
+def _parse_strict_policy(raw: str | None) -> MemoryRetentionPolicy:
+    if raw is None:
+        return MemoryRetentionPolicy()
+    try:
+        parsed = json.loads(raw)
+        if not isinstance(parsed, dict) or not isinstance(parsed.get("memory_enabled"), bool):
+            raise ValueError("Policy JSON missing explicit boolean 'memory_enabled'.")
+        return MemoryRetentionPolicy.model_validate(parsed)
+    except Exception as exc:
+        raise MemoryPolicyUnavailableError() from exc
+
+
+def _policy_to_settings_response(
+    policy: MemoryRetentionPolicy,
+    *,
+    raw_updated_at: str | None,
+) -> MemorySettingsResponse:
+    try:
+        updated_iso = (
+            normalize_utc_iso(raw_updated_at)
+            if raw_updated_at is not None
+            else datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        )
+    except MemoryValidationError as exc:
+        raise MemoryPolicyUnavailableError() from exc
+
+    return MemorySettingsResponse(
+        memory_enabled=policy.memory_enabled,
+        memory_capture_mode=policy.memory_capture_mode,
+        memory_retention_days=policy.memory_retention_days,
+        save_conversation_history=policy.save_conversation_history,
+        conversation_retention_days=policy.conversation_retention_days,
+        updated_at=updated_iso or datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+    )
+
+
+def _raise_settings_boundary_error(
+    exc: StorageAccessDeniedError,
+    *,
+    reg: IncognitoSessionRegistry,
+    claimed_incognito: bool,
+    incognito_code: str,
+    incognito_message: str,
+) -> None:
+    msg = str(exc)
+    if "shutting down" in msg.lower():
+        raise MemoryServiceError(
+            code="SERVICE_SHUTTING_DOWN",
+            message="Local AI sidecar is shutting down.",
+            http_status=503,
+        ) from exc
+    if reg.current_mode == "incognito" or claimed_incognito or "incognito" in msg.lower():
+        raise MemoryAuthorizationError(incognito_message, code=incognito_code) from exc
+    raise MemoryAuthorizationError(msg, code="SESSION_OR_INCOGNITO_REJECTED") from exc
 
 
 def _to_consume_record(verified: VerifiedApproval) -> ApprovalConsumeRecord:
@@ -80,16 +147,211 @@ class MemoryService:
 
     async def get_retention_policy(self) -> MemoryRetentionPolicy:
         raw = await self._repo.get_setting(_POLICY_SETTINGS_KEY)
-        if not raw:
+        if raw is None:
             return MemoryRetentionPolicy()
         try:
-            return MemoryRetentionPolicy.model_validate(json.loads(raw))
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict) or not isinstance(parsed.get("memory_enabled"), bool):
+                raise ValueError("Policy JSON missing required boolean 'memory_enabled'.")
+            return MemoryRetentionPolicy.model_validate(parsed)
         except Exception:
+            # Corrupted or unverifiable persisted policy state must never silently enable memory.
+            return MemoryRetentionPolicy(
+                memory_enabled=False,
+                memory_capture_mode="manual_only",
+                save_conversation_history=False,
+            )
+
+    async def get_retention_policy_strict(self) -> MemoryRetentionPolicy:
+        """
+        Read persisted retention policy strictly for gating (Decision D3).
+        Absent row -> Phase 6 documented default (memory_enabled=True, ask mode).
+        Corrupted, incomplete, or unreadable row -> raises MemoryPolicyUnavailableError (503).
+        """
+        try:
+            raw = await self._repo.get_setting(_POLICY_SETTINGS_KEY)
+        except Exception as exc:
+            raise MemoryPolicyUnavailableError() from exc
+        if raw is None:
             return MemoryRetentionPolicy()
+        try:
+            parsed = json.loads(raw)
+            if not isinstance(parsed, dict) or not isinstance(parsed.get("memory_enabled"), bool):
+                raise ValueError("Policy JSON missing explicit boolean 'memory_enabled'.")
+            return MemoryRetentionPolicy.model_validate(parsed)
+        except Exception as exc:
+            raise MemoryPolicyUnavailableError() from exc
 
     async def set_retention_policy(self, policy: MemoryRetentionPolicy) -> MemoryRetentionPolicy:
         await self._repo.set_setting(_POLICY_SETTINGS_KEY, policy.model_dump_json())
         return policy
+
+    async def get_settings(
+        self,
+        *,
+        session_id: str | None,
+        claimed_incognito: bool = False,
+        trusted_context: TrustedSessionContext | None = None,
+    ) -> MemorySettingsResponse:
+        """
+        Read persistent memory settings in Normal mode after capturing a snapshot and
+        acquiring a bounded Normal-mode PersistentOperationLease before accessing SQLite.
+        """
+        reg = self._repo.incognito_registry
+        try:
+            snapshot = reg.capture_session_snapshot(
+                session_id=session_id,
+                trusted_context=trusted_context,
+                claimed_incognito=claimed_incognito,
+            )
+        except StorageAccessDeniedError as exc:
+            _raise_settings_boundary_error(
+                exc,
+                reg=reg,
+                claimed_incognito=claimed_incognito,
+                incognito_code="INCOGNITO_ACTIVE",
+                incognito_message="Memory settings cannot be read while Incognito mode is active.",
+            )
+
+        if snapshot.mode == "incognito":
+            raise MemoryAuthorizationError(
+                "Memory settings cannot be read while Incognito mode is active.",
+                code="INCOGNITO_ACTIVE",
+            )
+
+        try:
+            lease = reg.acquire_persistent_lease(
+                snapshot=snapshot,
+                operation_type="settings_read",
+            )
+        except StorageAccessDeniedError as exc:
+            _raise_settings_boundary_error(
+                exc,
+                reg=reg,
+                claimed_incognito=claimed_incognito,
+                incognito_code="INCOGNITO_ACTIVE",
+                incognito_message="Memory settings cannot be read while Incognito mode is active.",
+            )
+
+        try:
+            try:
+                row = await self._repo.get_setting_with_lease(_POLICY_SETTINGS_KEY, lease=lease)
+            except StorageAccessDeniedError as exc:
+                _raise_settings_boundary_error(
+                    exc,
+                    reg=reg,
+                    claimed_incognito=claimed_incognito,
+                    incognito_code="INCOGNITO_ACTIVE",
+                    incognito_message=(
+                        "Memory settings cannot be read while Incognito mode is active."
+                    ),
+                )
+            except sqlite3.Error as exc:
+                raise MemoryPolicyUnavailableError() from exc
+
+            raw_json = row[0] if row is not None else None
+            raw_updated = row[1] if row is not None else None
+            policy = _parse_strict_policy(raw_json)
+            return _policy_to_settings_response(policy, raw_updated_at=raw_updated)
+        finally:
+            reg.release_persistent_lease(lease)
+
+    async def update_settings(
+        self,
+        request: MemorySettingsUpdateRequest,
+        *,
+        session_id: str | None,
+        claimed_incognito: bool = False,
+        trusted_context: TrustedSessionContext | None = None,
+    ) -> MemorySettingsResponse:
+        """
+        Atomically update supplied memory settings in Normal mode inside a BEGIN IMMEDIATE
+        transaction protected by a registered PersistentOperationLease.
+        """
+        if not request.model_fields_set:
+            raise MemoryValidationError(
+                "At least one memory setting field must be provided.",
+                code="INVALID_SETTINGS_UPDATE",
+            )
+
+        reg = self._repo.incognito_registry
+        try:
+            snapshot = reg.capture_session_snapshot(
+                session_id=session_id,
+                trusted_context=trusted_context,
+                claimed_incognito=claimed_incognito,
+            )
+        except StorageAccessDeniedError as exc:
+            _raise_settings_boundary_error(
+                exc,
+                reg=reg,
+                claimed_incognito=claimed_incognito,
+                incognito_code="INCOGNITO_PERSISTENCE_DENIED",
+                incognito_message=(
+                    "Memory settings cannot be modified while Incognito mode is active."
+                ),
+            )
+
+        if snapshot.mode == "incognito":
+            raise MemoryAuthorizationError(
+                "Memory settings cannot be modified while Incognito mode is active.",
+                code="INCOGNITO_PERSISTENCE_DENIED",
+            )
+
+        try:
+            lease = reg.acquire_persistent_lease(
+                snapshot=snapshot,
+                operation_type="settings_write",
+            )
+        except StorageAccessDeniedError as exc:
+            _raise_settings_boundary_error(
+                exc,
+                reg=reg,
+                claimed_incognito=claimed_incognito,
+                incognito_code="INCOGNITO_PERSISTENCE_DENIED",
+                incognito_message=(
+                    "Memory settings cannot be modified while Incognito mode is active."
+                ),
+            )
+
+        patch_values = {field: getattr(request, field) for field in request.model_fields_set}
+
+        def _merge_in_tx(existing_raw: str | None) -> str:
+            base_policy = _parse_strict_policy(existing_raw)
+            merged_dict = base_policy.model_dump()
+            merged_dict.update(patch_values)
+            updated_policy = MemoryRetentionPolicy.model_validate(merged_dict)
+            return updated_policy.model_dump_json()
+
+        try:
+            try:
+                await reg.await_citation_and_extraction_commit_drain_async(lease=lease)
+                merged_json, updated_iso = await self._repo.update_setting_atomic_with_lease(
+                    _POLICY_SETTINGS_KEY,
+                    lease=lease,
+                    merge_fn=_merge_in_tx,
+                )
+            except StorageAccessDeniedError as exc:
+                _raise_settings_boundary_error(
+                    exc,
+                    reg=reg,
+                    claimed_incognito=claimed_incognito,
+                    incognito_code="INCOGNITO_PERSISTENCE_DENIED",
+                    incognito_message=(
+                        "Memory settings cannot be modified while Incognito mode is active."
+                    ),
+                )
+            except StorageBusyError as exc:
+                raise MemoryServiceError(
+                    code="SERVICE_BUSY",
+                    message=("Memory settings update timed out waiting for active delivery drain."),
+                    http_status=503,
+                ) from exc
+
+            final_policy = _parse_strict_policy(merged_json)
+            return _policy_to_settings_response(final_policy, raw_updated_at=updated_iso)
+        finally:
+            reg.release_persistent_lease(lease)
 
     def _assert_not_incognito(
         self,
@@ -133,7 +395,7 @@ class MemoryService:
         explicit_user_confirmed is NEVER trusted as authorization; actual user approval
         comes strictly from the Main-issued single-use approval token.
         """
-        policy = await self.get_retention_policy()
+        policy = await self.get_retention_policy_strict()
         if not policy.memory_enabled:
             raise MemoryAuthorizationError(
                 "Long-term memory is currently disabled in user consent settings.",
@@ -168,6 +430,8 @@ class MemoryService:
         session_id: str | None = None,
         claimed_incognito: bool = False,
         trusted_context: TrustedSessionContext | None = None,
+        commit_lease: PersistentOperationLease | None = None,
+        extra_in_tx_guard: Callable[[sqlite3.Connection], None] | None = None,
     ) -> MemoryResponse:
         # Step 1: Non-DB boundary, consent, content safety, expiry, and approval signature checks
         self._assert_not_incognito(
@@ -259,7 +523,9 @@ class MemoryService:
                 trusted_context=trusted_context,
                 claimed_incognito=claimed_incognito,
                 approval=approval_consume,
+                pre_approval_tx_guard=extra_in_tx_guard,
                 in_tx_guard=_in_tx_guard,
+                commit_lease=commit_lease,
             )
         except ApprovalAlreadyUsedStorageError as exc:
             raise MemoryAuthorizationError(
@@ -280,6 +546,7 @@ class MemoryService:
         session_id: str | None = None,
         claimed_incognito: bool = False,
         trusted_context: TrustedSessionContext | None = None,
+        commit_lease: PersistentOperationLease | None = None,
     ) -> MemoryResponse:
         """
         Save a low-sensitivity preference ONLY when backend policy is auto_preferences,
@@ -290,7 +557,7 @@ class MemoryService:
             claimed_incognito=claimed_incognito,
             trusted_context=trusted_context,
         )
-        policy = await self.get_retention_policy()
+        policy = await self.get_retention_policy_strict()
         if not policy.memory_enabled or policy.memory_capture_mode != "auto_preferences":
             raise MemoryAuthorizationError(
                 "Auto-Save Preferences policy is not enabled.",
@@ -333,6 +600,7 @@ class MemoryService:
             session_id=effective_sid,
             claimed_incognito=claimed_incognito,
             trusted_context=trusted_context,
+            commit_lease=commit_lease,
         )
 
     async def get_memory(

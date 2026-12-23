@@ -7,6 +7,7 @@ import contextlib
 import json
 import logging
 import re
+import sqlite3
 import threading
 import uuid
 from collections import OrderedDict
@@ -23,6 +24,7 @@ from app.memory.exceptions import (
     MemoryAuthorizationError,
     MemoryConflictError,
     MemoryNotFoundError,
+    MemoryPolicyUnavailableError,
     MemorySensitiveRejectedError,
     MemoryValidationError,
 )
@@ -35,8 +37,13 @@ from app.memory.schemas import (
     MemoryResponse,
 )
 from app.memory.sensitive_guard import validate_memory_content_safety
-from app.memory.service import MemoryService
-from app.storage.incognito import TrustedSessionContext
+from app.memory.service import _POLICY_SETTINGS_KEY, MemoryService, _parse_strict_policy
+from app.storage.exceptions import StorageAccessDeniedError, StorageBusyError
+from app.storage.incognito import (
+    ExtractionAdmission,
+    PersistentOperationLease,
+    TrustedSessionContext,
+)
 
 logger = logging.getLogger("saarthi.memory.extractor")
 
@@ -195,12 +202,15 @@ class PendingProposalListResponse(BaseModel):
 
 @dataclass
 class _ProposalSlot:
-    """Volatile proposal slot tracking immutable owner & state across concurrent operations."""
+    """Volatile proposal slot tracking immutable owner, state, and origin snapshot versions."""
 
     proposal: MemoryProposal
     owner_session_id: str
     expires_at: datetime
     state: Literal["pending", "committing"] = "pending"
+    origin_policy_version: int | None = None
+    origin_invalidating_mutation_version: int | None = None
+    origin_generation: int | None = None
 
 
 class PendingProposalStore:
@@ -231,7 +241,14 @@ class PendingProposalStore:
         for pid in expired_ids:
             self._entries.pop(pid, None)
 
-    def add(self, proposal: MemoryProposal) -> None:
+    def add(
+        self,
+        proposal: MemoryProposal,
+        *,
+        origin_policy_version: int | None = None,
+        origin_invalidating_mutation_version: int | None = None,
+        origin_generation: int | None = None,
+    ) -> None:
         owner_sid = _require_proposal_session_id(proposal.owner_session_id)
         with self._lock:
             self._evict_expired_locked()
@@ -257,7 +274,29 @@ class PendingProposalStore:
                 owner_session_id=owner_sid,
                 expires_at=exp,
                 state="pending",
+                origin_policy_version=origin_policy_version,
+                origin_invalidating_mutation_version=origin_invalidating_mutation_version,
+                origin_generation=origin_generation,
             )
+
+    def has_equivalent_pending(
+        self,
+        *,
+        owner_session_id: str,
+        category: str,
+        content: str,
+    ) -> bool:
+        norm_target = " ".join(content.lower().split())
+        with self._lock:
+            self._evict_expired_locked()
+            for slot in self._entries.values():
+                if (
+                    slot.owner_session_id == owner_session_id
+                    and slot.proposal.category == category
+                    and " ".join(slot.proposal.content.lower().split()) == norm_target
+                ):
+                    return True
+            return False
 
     def get(self, proposal_id: str, *, owner_session_id: str) -> MemoryProposal | None:
         with self._lock:
@@ -267,11 +306,25 @@ class PendingProposalStore:
                 return None
             return slot.proposal.model_copy(deep=True)
 
-    def claim_for_commit(self, proposal_id: str, *, owner_session_id: str) -> MemoryProposal:
+    def is_slot_committing(self, proposal_id: str, *, owner_session_id: str) -> bool:
+        """Verify proposal slot remains owned and claimed in 'committing' state."""
+        with self._lock:
+            slot = self._entries.get(proposal_id)
+            return (
+                slot is not None
+                and slot.owner_session_id == owner_session_id
+                and slot.state == "committing"
+            )
+
+    def claim_for_commit_with_origin(
+        self,
+        proposal_id: str,
+        *,
+        owner_session_id: str,
+    ) -> tuple[MemoryProposal, int | None, int | None, int | None]:
         """
         Atomically verify ownership and claim a pending proposal into 'committing' state
-        before any await. Foreign-owned proposals return MemoryNotFoundError (404) without
-        disclosing existence or state; same-owner concurrent commits return 409 conflict.
+        before any await, returning the proposal copy alongside immutable origin metadata.
         """
         with self._lock:
             self._evict_expired_locked()
@@ -287,7 +340,24 @@ class PendingProposalStore:
                 self._entries.pop(proposal_id, None)
                 raise MemoryNotFoundError(proposal_id)
             slot.state = "committing"
-            return slot.proposal.model_copy(deep=True)
+            return (
+                slot.proposal.model_copy(deep=True),
+                slot.origin_policy_version,
+                slot.origin_invalidating_mutation_version,
+                slot.origin_generation,
+            )
+
+    def claim_for_commit(self, proposal_id: str, *, owner_session_id: str) -> MemoryProposal:
+        """
+        Atomically verify ownership and claim a pending proposal into 'committing' state
+        before any await. Foreign-owned proposals return MemoryNotFoundError (404) without
+        disclosing existence or state; same-owner concurrent commits return 409 conflict.
+        """
+        proposal, _pver, _mver, _gen = self.claim_for_commit_with_origin(
+            proposal_id,
+            owner_session_id=owner_session_id,
+        )
+        return proposal
 
     def finalize_commit(self, proposal_id: str, *, owner_session_id: str) -> None:
         """Remove a committed proposal slot after persistence succeeds for its owner."""
@@ -363,6 +433,21 @@ class PendingProposalStore:
             self._entries.clear()
             return count
 
+    def clear_for_session(self, owner_session_id: str) -> int:
+        """
+        Purge all volatile proposals belonging strictly to `owner_session_id` without
+        disturbing proposals belonging to any other active or normal session.
+        """
+        with self._lock:
+            target_ids = [
+                pid
+                for pid, slot in self._entries.items()
+                if slot.owner_session_id == owner_session_id
+            ]
+            for pid in target_ids:
+                self._entries.pop(pid, None)
+            return len(target_ids)
+
 
 @dataclass(frozen=True)
 class _TurnEligibilityCheck:
@@ -398,6 +483,8 @@ class MemoryExtractionOrchestrator:
         self._processed_turns: OrderedDict[tuple[str, str], str] = OrderedDict()
         self._in_flight_turns: set[tuple[str, str]] = set()
         self._active_tasks: dict[tuple[str, str], asyncio.Task[ExtractionRunResponse]] = {}
+        self._committing_turn_keys: set[tuple[str, str]] = set()
+        self._shutdown_monitored_tasks: set[asyncio.Task[ExtractionRunResponse]] = set()
         self._semaphore = asyncio.Semaphore(max_in_flight)
         self._accepting = True
 
@@ -474,8 +561,14 @@ class MemoryExtractionOrchestrator:
         if turn_key in self._processed_turns or turn_key in self._in_flight_turns:
             return _TurnEligibilityCheck(False, "skipped_duplicate_turn")
 
-        # 4. Consent policy checks
-        policy = await self._memory_service.get_retention_policy()
+        # 4. Consent policy checks (strict: corrupted/unverifiable policy suppresses extraction)
+        try:
+            policy = await self._memory_service.get_retention_policy_strict()
+        except MemoryPolicyUnavailableError:
+            logger.warning(
+                "Skipped automatic extraction because persisted memory policy is unavailable."
+            )
+            return _TurnEligibilityCheck(False, "skipped_memory_disabled")
         if not policy.memory_enabled:
             return _TurnEligibilityCheck(False, "skipped_memory_disabled")
         if policy.memory_capture_mode == "manual_only":
@@ -507,196 +600,338 @@ class MemoryExtractionOrchestrator:
         claimed_incognito: bool = False,
         trusted_context: TrustedSessionContext | None = None,
         cancel_event: asyncio.Event | None = None,
+        extraction_admission: ExtractionAdmission | None = None,
     ) -> ExtractionRunResponse:
         """
         Execute bounded, non-throwing Gemini structured extraction + validation pipeline.
         Pending proposals remain in volatile RAM and are never written before approval.
         """
-        if not self._accepting:
-            return ExtractionRunResponse(
-                status="extraction_failed",
-                turn_id=req.turn_id,
-                error_code="SERVICE_SHUTTING_DOWN",
-            )
+        registry = self._memory_service._repo.incognito_registry
+        commit_lease: PersistentOperationLease | None = None
+        ext_adm: ExtractionAdmission | None = extraction_admission
 
-        elig = await self._check_eligibility(
-            req,
-            session_id=session_id,
-            claimed_incognito=claimed_incognito,
-            trusted_context=trusted_context,
-        )
-        if not elig.eligible:
-            if elig.status == "skipped_trivial":
-                owner_sid = _require_proposal_session_id(session_id)
-                self._mark_turn_processed(owner_sid, req.turn_id)
-            return ExtractionRunResponse(status=elig.status, turn_id=req.turn_id)
-
-        owner_sid = _require_proposal_session_id(session_id)
-        turn_key = (owner_sid, req.turn_id)
-        self._in_flight_turns.add(turn_key)
         try:
-            prompt_input = MemoryExtractionPromptInput(
-                turn_id=req.turn_id,
-                user_message=req.user_message[:4000],
-                assistant_reply=req.assistant_reply[:2000],
-                language_mode=req.language_mode,
+            if not self._accepting:
+                return ExtractionRunResponse(
+                    status="extraction_failed",
+                    turn_id=req.turn_id,
+                    error_code="SERVICE_SHUTTING_DOWN",
+                )
+
+            elig = await self._check_eligibility(
+                req,
+                session_id=session_id,
+                claimed_incognito=claimed_incognito,
+                trusted_context=trusted_context,
             )
+            if not elig.eligible:
+                if elig.status == "skipped_trivial":
+                    owner_sid = _require_proposal_session_id(session_id)
+                    self._mark_turn_processed(owner_sid, req.turn_id)
+                return ExtractionRunResponse(status=elig.status, turn_id=req.turn_id)
 
-            try:
-                raw_text = await self._provider.extract_memories(
-                    prompt_input, cancel_event=cancel_event
-                )
-            except AIProviderError as exc:
-                logger.warning("Extraction skipped due to AI provider error code=%s", exc.code)
-                return ExtractionRunResponse(
-                    status="extraction_failed",
-                    turn_id=req.turn_id,
-                    error_code=str(exc.code),
-                )
-            except Exception:
-                logger.warning("Unexpected provider failure during extraction turn=%s", req.turn_id)
-                return ExtractionRunResponse(
-                    status="extraction_failed",
-                    turn_id=req.turn_id,
-                    error_code="EXTRACTION_PROVIDER_ERROR",
-                )
-
-            if len(raw_text.encode("utf-8")) > MAX_EXTRACTION_RAW_JSON_BYTES:
-                return ExtractionRunResponse(
-                    status="extraction_failed",
-                    turn_id=req.turn_id,
-                    error_code="EXTRACTION_OUTPUT_TOO_LARGE",
-                )
-
-            try:
-                parsed_obj = json.loads(raw_text)
-                envelope = RawExtractionEnvelope.model_validate(parsed_obj)
-            except (json.JSONDecodeError, ValidationError):
-                logger.warning("Rejected malformed or schema-invalid extraction output.")
-                return ExtractionRunResponse(
-                    status="extraction_failed",
-                    turn_id=req.turn_id,
-                    error_code="INVALID_EXTRACTION_SCHEMA",
-                )
-
-            # Resolve optional verified provenance (only if rows actually exist in SQLite)
-            repo = self._memory_service._repo
-            verified_conv_id: str | None = None
-            verified_msg_id: str | None = None
-            if req.source_conversation_id is not None and await repo.conversation_exists(
-                req.source_conversation_id
-            ):
-                verified_conv_id = req.source_conversation_id
-                if req.source_message_id is not None and await repo.message_exists(
-                    req.source_message_id, conversation_id=verified_conv_id
-                ):
-                    verified_msg_id = req.source_message_id
-
-            policy = await self._memory_service.get_retention_policy()
-            proposals: list[MemoryProposal] = []
-            auto_saved: list[MemoryResponse] = []
-            filtered_count = 0
-            seen_batch_keys: set[tuple[str, str]] = set()
-
-            for cand in envelope.candidates[:MAX_PROPOSALS_PER_TURN]:
-                # 1. Category normalization
+            owner_sid = _require_proposal_session_id(session_id)
+            if ext_adm is None:
                 try:
-                    norm_cat = normalize_category_name(cand.category)
-                except ValueError:
-                    filtered_count += 1
-                    continue
-
-                # 2. Confidence & triviality/injection guard
-                clean_content = " ".join(cand.content.split())
-                clean_reason = " ".join(cand.reason.split())
-                if (
-                    cand.confidence < MIN_CONFIDENCE_THRESHOLD
-                    or len(clean_content) > MAX_MEMORY_CONTENT_CHARS
-                ):
-                    filtered_count += 1
-                    continue
-                if self._is_trivial_or_injected_candidate(clean_content, clean_reason):
-                    filtered_count += 1
-                    continue
-
-                clean_entities = [e.strip()[:64] for e in cand.entities if e.strip()][:8]
-
-                # 3. Post-Gemini secret & sensitive guard (reject any PII/secret output)
-                try:
-                    validate_memory_content_safety(
-                        content=clean_content,
-                        entities=[*clean_entities, clean_reason],
-                        sensitive_consent_acknowledged=False,
-                        is_auto_capture=True,
+                    snapshot = registry.capture_session_snapshot(
+                        session_id=owner_sid,
+                        trusted_context=trusted_context,
+                        claimed_incognito=claimed_incognito,
                     )
-                except (MemoryValidationError, MemorySensitiveRejectedError):
-                    filtered_count += 1
-                    continue
+                    ext_adm = registry.admit_background_extraction(
+                        snapshot=snapshot,
+                        turn_id=req.turn_id,
+                        cancel_event=cancel_event,
+                        loop=asyncio.get_running_loop(),
+                    )
+                except StorageAccessDeniedError:
+                    return ExtractionRunResponse(
+                        status="skipped_incognito",
+                        turn_id=req.turn_id,
+                    )
 
-                # 4. In-batch + SQLite Stage 4 lexical duplicate filter
-                dedup_key = (norm_cat, clean_content.lower())
-                if dedup_key in seen_batch_keys:
-                    filtered_count += 1
-                    continue
-                existing_dup = await repo.find_duplicate_memory(
-                    category=norm_cat,
-                    content=clean_content,
+            effective_cancel = cancel_event if cancel_event is not None else ext_adm.cancel_event
+            if (
+                cancel_event is not None
+                and cancel_event.is_set()
+                and registry.current_mode == "normal"
+            ):
+                return ExtractionRunResponse(
+                    status="extraction_failed",
+                    turn_id=req.turn_id,
+                    error_code="REQUEST_CANCELLED",
                 )
-                if existing_dup is not None:
-                    filtered_count += 1
-                    continue
-                seen_batch_keys.add(dedup_key)
+            if effective_cancel.is_set() or not registry.is_extraction_admission_active(ext_adm):
+                if registry.current_mode != "normal":
+                    return ExtractionRunResponse(status="skipped_incognito", turn_id=req.turn_id)
+                return ExtractionRunResponse(
+                    status="skipped_incomplete_turn",
+                    turn_id=req.turn_id,
+                )
 
-                # 5. Policy disposition: Auto-Save Preferences vs Pending RAM Proposal
+            turn_key = (owner_sid, req.turn_id)
+            self._in_flight_turns.add(turn_key)
+            try:
+                prompt_input = MemoryExtractionPromptInput(
+                    turn_id=req.turn_id,
+                    user_message=req.user_message[:4000],
+                    assistant_reply=req.assistant_reply[:2000],
+                    language_mode=req.language_mode,
+                )
+
+                try:
+                    raw_text = await self._provider.extract_memories(
+                        prompt_input, cancel_event=ext_adm.cancel_event
+                    )
+                except AIProviderError as exc:
+                    logger.warning("Extraction skipped due to AI provider error code=%s", exc.code)
+                    return ExtractionRunResponse(
+                        status="extraction_failed",
+                        turn_id=req.turn_id,
+                        error_code=str(exc.code),
+                    )
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    logger.warning(
+                        "Unexpected provider failure during extraction turn=%s", req.turn_id
+                    )
+                    return ExtractionRunResponse(
+                        status="extraction_failed",
+                        turn_id=req.turn_id,
+                        error_code="EXTRACTION_PROVIDER_ERROR",
+                    )
+
+                if not self._accepting:
+                    return ExtractionRunResponse(
+                        status="extraction_failed",
+                        turn_id=req.turn_id,
+                        error_code="SERVICE_SHUTTING_DOWN",
+                    )
+
                 if (
-                    policy.memory_capture_mode == "auto_preferences"
-                    and norm_cat == "preference"
-                    and cand.confidence >= MIN_AUTO_PREFERENCE_CONFIDENCE
+                    effective_cancel.is_set()
+                    or ext_adm.cancel_event.is_set()
+                    or not registry.is_extraction_admission_active(ext_adm)
                 ):
-                    try:
-                        saved = await self._memory_service.auto_save_extracted_preference(
-                            content=clean_content,
-                            entities=clean_entities,
-                            confidence=cand.confidence,
-                            source_conversation_id=verified_conv_id,
-                            source_message_id=verified_msg_id,
-                            session_id=session_id,
-                            claimed_incognito=claimed_incognito,
-                            trusted_context=trusted_context,
+                    if (
+                        registry.current_mode != "normal"
+                        or registry.current_generation != ext_adm.generation
+                    ):
+                        return ExtractionRunResponse(
+                            status="skipped_incognito",
+                            turn_id=req.turn_id,
                         )
-                        auto_saved.append(saved)
-                        continue
-                    except Exception:
+                    if ext_adm.bound_policy_version != registry.current_policy_version:
+                        return ExtractionRunResponse(
+                            status="skipped_memory_disabled",
+                            turn_id=req.turn_id,
+                        )
+                    return ExtractionRunResponse(
+                        status="skipped_incomplete_turn",
+                        turn_id=req.turn_id,
+                    )
+
+                if len(raw_text.encode("utf-8")) > MAX_EXTRACTION_RAW_JSON_BYTES:
+                    return ExtractionRunResponse(
+                        status="extraction_failed",
+                        turn_id=req.turn_id,
+                        error_code="EXTRACTION_OUTPUT_TOO_LARGE",
+                    )
+
+                try:
+                    parsed_obj = json.loads(raw_text)
+                    envelope = RawExtractionEnvelope.model_validate(parsed_obj)
+                except (json.JSONDecodeError, ValidationError):
+                    logger.warning("Rejected malformed or schema-invalid extraction output.")
+                    return ExtractionRunResponse(
+                        status="extraction_failed",
+                        turn_id=req.turn_id,
+                        error_code="INVALID_EXTRACTION_SCHEMA",
+                    )
+
+                try:
+                    commit_lease = await registry.acquire_extraction_commit_lease_async(ext_adm)
+                except StorageAccessDeniedError:
+                    if (
+                        registry.current_mode != "normal"
+                        or registry.current_generation != ext_adm.generation
+                    ):
+                        return ExtractionRunResponse(
+                            status="skipped_incognito",
+                            turn_id=req.turn_id,
+                        )
+                    if ext_adm.bound_policy_version != registry.current_policy_version:
+                        return ExtractionRunResponse(
+                            status="skipped_memory_disabled",
+                            turn_id=req.turn_id,
+                        )
+                    return ExtractionRunResponse(
+                        status="skipped_incomplete_turn",
+                        turn_id=req.turn_id,
+                    )
+                except StorageBusyError:
+                    return ExtractionRunResponse(
+                        status="extraction_failed",
+                        turn_id=req.turn_id,
+                        error_code="SERVICE_BUSY",
+                    )
+
+                self._committing_turn_keys.add(turn_key)
+
+                try:
+                    policy = await self._memory_service.get_retention_policy_strict()
+                except MemoryPolicyUnavailableError:
+                    return ExtractionRunResponse(
+                        status="skipped_memory_disabled",
+                        turn_id=req.turn_id,
+                    )
+                if not policy.memory_enabled:
+                    return ExtractionRunResponse(
+                        status="skipped_memory_disabled",
+                        turn_id=req.turn_id,
+                    )
+                if policy.memory_capture_mode == "manual_only":
+                    return ExtractionRunResponse(
+                        status="skipped_manual_only",
+                        turn_id=req.turn_id,
+                    )
+
+                # Resolve optional verified provenance strictly inside commit lease
+                repo = self._memory_service._repo
+                verified_conv_id: str | None = None
+                verified_msg_id: str | None = None
+                if req.source_conversation_id is not None and await repo.conversation_exists(
+                    req.source_conversation_id
+                ):
+                    verified_conv_id = req.source_conversation_id
+                    if req.source_message_id is not None and await repo.message_exists(
+                        req.source_message_id, conversation_id=verified_conv_id
+                    ):
+                        verified_msg_id = req.source_message_id
+
+                proposals: list[MemoryProposal] = []
+                auto_saved: list[MemoryResponse] = []
+                filtered_count = 0
+                seen_batch_keys: set[tuple[str, str]] = set()
+
+                for cand in envelope.candidates[:MAX_PROPOSALS_PER_TURN]:
+                    # 1. Category normalization
+                    try:
+                        norm_cat = normalize_category_name(cand.category)
+                    except ValueError:
                         filtered_count += 1
                         continue
 
-                proposal = MemoryProposal(
-                    proposal_id=f"prop_{uuid.uuid4().hex[:16]}",
-                    owner_session_id=owner_sid,
-                    category=norm_cat,  # type: ignore[arg-type]
-                    content=clean_content,
-                    entities=clean_entities,
-                    confidence=round(cand.confidence, 4),
-                    reason=clean_reason,
-                    source_turn_id=req.turn_id,
-                    source_conversation_id=verified_conv_id,
-                    source_message_id=verified_msg_id,
-                    created_at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
-                    status="pending",
-                )
-                self._proposals.add(proposal)
-                proposals.append(proposal)
+                    # 2. Confidence & triviality/injection guard
+                    clean_content = " ".join(cand.content.split())
+                    clean_reason = " ".join(cand.reason.split())
+                    if (
+                        cand.confidence < MIN_CONFIDENCE_THRESHOLD
+                        or len(clean_content) > MAX_MEMORY_CONTENT_CHARS
+                    ):
+                        filtered_count += 1
+                        continue
+                    if self._is_trivial_or_injected_candidate(clean_content, clean_reason):
+                        filtered_count += 1
+                        continue
 
-            self._mark_turn_processed(owner_sid, req.turn_id)
-            return ExtractionRunResponse(
-                status="completed",
-                turn_id=req.turn_id,
-                proposals=proposals,
-                auto_saved_memories=auto_saved,
-                filtered_count=filtered_count,
-            )
+                    clean_entities = [e.strip()[:64] for e in cand.entities if e.strip()][:8]
+
+                    # 3. Post-Gemini secret & sensitive guard (reject any PII/secret output)
+                    try:
+                        validate_memory_content_safety(
+                            content=clean_content,
+                            entities=[*clean_entities, clean_reason],
+                            sensitive_consent_acknowledged=False,
+                            is_auto_capture=True,
+                        )
+                    except (MemoryValidationError, MemorySensitiveRejectedError):
+                        filtered_count += 1
+                        continue
+
+                    # 4. In-batch + SQLite + RAM proposal duplicate filter (Safeguard 6A)
+                    dedup_key = (norm_cat, clean_content.lower())
+                    if dedup_key in seen_batch_keys:
+                        filtered_count += 1
+                        continue
+                    existing_dup = await repo.find_duplicate_memory(
+                        category=norm_cat,
+                        content=clean_content,
+                    )
+                    if existing_dup is not None:
+                        filtered_count += 1
+                        continue
+                    if self._proposals.has_equivalent_pending(
+                        owner_session_id=owner_sid,
+                        category=norm_cat,
+                        content=clean_content,
+                    ):
+                        filtered_count += 1
+                        continue
+                    seen_batch_keys.add(dedup_key)
+
+                    # 5. Policy disposition: Auto-Save Preferences vs Pending RAM Proposal
+                    if (
+                        policy.memory_capture_mode == "auto_preferences"
+                        and norm_cat == "preference"
+                        and cand.confidence >= MIN_AUTO_PREFERENCE_CONFIDENCE
+                    ):
+                        try:
+                            saved = await self._memory_service.auto_save_extracted_preference(
+                                content=clean_content,
+                                entities=clean_entities,
+                                confidence=cand.confidence,
+                                source_conversation_id=verified_conv_id,
+                                source_message_id=verified_msg_id,
+                                session_id=owner_sid,
+                                claimed_incognito=claimed_incognito,
+                                trusted_context=trusted_context,
+                                commit_lease=commit_lease,
+                            )
+                            auto_saved.append(saved)
+                            continue
+                        except Exception:
+                            filtered_count += 1
+                            continue
+
+                    proposal = MemoryProposal(
+                        proposal_id=f"prop_{uuid.uuid4().hex[:16]}",
+                        owner_session_id=owner_sid,
+                        category=norm_cat,  # type: ignore[arg-type]
+                        content=clean_content,
+                        entities=clean_entities,
+                        confidence=round(cand.confidence, 4),
+                        reason=clean_reason,
+                        source_turn_id=req.turn_id,
+                        source_conversation_id=verified_conv_id,
+                        source_message_id=verified_msg_id,
+                        created_at=datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%S.%fZ"),
+                        status="pending",
+                    )
+                    self._proposals.add(
+                        proposal,
+                        origin_policy_version=ext_adm.bound_policy_version,
+                        origin_invalidating_mutation_version=(
+                            ext_adm.bound_invalidating_mutation_version
+                        ),
+                        origin_generation=ext_adm.generation,
+                    )
+                    proposals.append(proposal)
+
+                self._mark_turn_processed(owner_sid, req.turn_id)
+                return ExtractionRunResponse(
+                    status="completed",
+                    turn_id=req.turn_id,
+                    proposals=proposals,
+                    auto_saved_memories=auto_saved,
+                    filtered_count=filtered_count,
+                )
+            finally:
+                self._committing_turn_keys.discard(turn_key)
+                self._in_flight_turns.discard(turn_key)
         finally:
-            self._in_flight_turns.discard(turn_key)
+            registry.release_extraction_entry(ext_adm, lease=commit_lease)
 
     def schedule_turn_extraction(
         self,
@@ -704,11 +939,13 @@ class MemoryExtractionOrchestrator:
         *,
         session_id: str | None = None,
         claimed_incognito: bool = False,
+        extraction_admission: ExtractionAdmission | None = None,
     ) -> asyncio.Task[ExtractionRunResponse] | None:
         """
         Schedule asynchronous post-turn extraction without ever delaying or failing chat.
         Skips cleanly during shutdown, active saturation, or duplicate turn IDs.
         """
+        registry = self._memory_service._repo.incognito_registry
         owner_sid = _require_proposal_session_id(session_id)
         turn_key = (owner_sid, req.turn_id)
         if (
@@ -716,21 +953,35 @@ class MemoryExtractionOrchestrator:
             or turn_key in self._processed_turns
             or turn_key in self._in_flight_turns
             or turn_key in self._active_tasks
+            or len(self._active_tasks) >= MAX_IN_FLIGHT_EXTRACTIONS
         ):
+            if extraction_admission is not None:
+                registry.release_extraction_entry(extraction_admission)
             return None
 
-        if len(self._active_tasks) >= MAX_IN_FLIGHT_EXTRACTIONS:
-            return None
+        entered_extract = False
 
         async def _runner() -> ExtractionRunResponse:
-            async with self._semaphore:
-                return await self.extract_from_completed_turn(
-                    req,
-                    session_id=owner_sid,
-                    claimed_incognito=claimed_incognito,
-                )
+            nonlocal entered_extract
+            try:
+                async with self._semaphore:
+                    entered_extract = True
+                    return await self.extract_from_completed_turn(
+                        req,
+                        session_id=owner_sid,
+                        claimed_incognito=claimed_incognito,
+                        extraction_admission=extraction_admission,
+                    )
+            finally:
+                if not entered_extract and extraction_admission is not None:
+                    registry.release_extraction_entry(extraction_admission)
 
-        task = asyncio.create_task(_runner(), name=f"extract_{req.turn_id}")
+        try:
+            task = asyncio.create_task(_runner(), name=f"extract_{req.turn_id}")
+        except BaseException:
+            if extraction_admission is not None:
+                registry.release_extraction_entry(extraction_admission)
+            raise
         self._active_tasks[turn_key] = task
         task.add_done_callback(lambda _t: self._active_tasks.pop(turn_key, None))
         return task
@@ -790,8 +1041,64 @@ class MemoryExtractionOrchestrator:
             trusted_context=trusted_context,
         )
         owner_sid = _require_proposal_session_id(session_id)
-        proposal = self._proposals.claim_for_commit(proposal_id, owner_session_id=owner_sid)
+        proposal, origin_policy_ver, origin_inv_mut_ver, origin_gen = (
+            self._proposals.claim_for_commit_with_origin(
+                proposal_id,
+                owner_session_id=owner_sid,
+            )
+        )
+        registry = self._memory_service._repo.incognito_registry
+        stale_evict = False
         try:
+            if (
+                origin_policy_ver is None
+                or origin_inv_mut_ver is None
+                or (origin_gen is not None and origin_gen != registry.current_generation)
+            ):
+                stale_evict = True
+                raise MemoryConflictError(
+                    "Pending memory proposal is missing or mismatched session origin metadata.",
+                    code="STALE_PROPOSAL",
+                )
+            if origin_policy_ver != registry.current_policy_version:
+                stale_evict = True
+                raise MemoryConflictError(
+                    "Memory settings changed after this proposal was generated.",
+                    code="STALE_PROPOSAL",
+                )
+            if origin_inv_mut_ver != registry.current_invalidating_mutation_version:
+                stale_evict = True
+                raise MemoryConflictError(
+                    "Stored memories changed after this proposal was generated.",
+                    code="STALE_PROPOSAL",
+                )
+
+            policy = await self._memory_service.get_retention_policy_strict()
+            if not policy.memory_enabled or policy.memory_capture_mode == "manual_only":
+                stale_evict = True
+                raise MemoryConflictError(
+                    "Memory settings no longer permit confirming extracted proposals.",
+                    code="STALE_PROPOSAL",
+                )
+
+            repo = self._memory_service._repo
+            if proposal.source_conversation_id is not None:
+                if not await repo.conversation_exists(proposal.source_conversation_id):
+                    stale_evict = True
+                    raise MemoryConflictError(
+                        "Proposal conversation provenance no longer exists.",
+                        code="STALE_PROPOSAL",
+                    )
+                if proposal.source_message_id is not None and not await repo.message_exists(
+                    proposal.source_message_id,
+                    conversation_id=proposal.source_conversation_id,
+                ):
+                    stale_evict = True
+                    raise MemoryConflictError(
+                        "Proposal message provenance no longer exists.",
+                        code="STALE_PROPOSAL",
+                    )
+
             resolved_category: MemoryCategory = (
                 cast(MemoryCategory, normalize_category_name(edits.category))
                 if edits.category is not None
@@ -813,15 +1120,82 @@ class MemoryExtractionOrchestrator:
                     sensitive_consent_acknowledged=False,
                 ),
             )
+
+            def _proposal_in_tx_guard(conn: sqlite3.Connection) -> None:
+                if not self._proposals.is_slot_committing(
+                    proposal_id,
+                    owner_session_id=owner_sid,
+                ):
+                    raise MemoryConflictError(
+                        "Pending memory proposal is no longer in committing state.",
+                        code="STALE_PROPOSAL",
+                    )
+                if not registry.is_normal_mode_active():
+                    raise MemoryAuthorizationError(
+                        "Proposal confirmation rejected because session is Incognito or closing.",
+                        code="INCOGNITO_ACTIVE",
+                    )
+                if origin_gen is not None and origin_gen != registry.current_generation:
+                    raise MemoryConflictError(
+                        "Pending memory proposal session generation is stale.",
+                        code="STALE_PROPOSAL",
+                    )
+                if origin_policy_ver != registry.current_policy_version:
+                    raise MemoryConflictError(
+                        "Memory settings changed before proposal commit.",
+                        code="STALE_PROPOSAL",
+                    )
+                if origin_inv_mut_ver != registry.current_invalidating_mutation_version:
+                    raise MemoryConflictError(
+                        "Stored memories changed before proposal commit.",
+                        code="STALE_PROPOSAL",
+                    )
+                pol_row = conn.execute(
+                    "SELECT value_json FROM user_settings WHERE key = ?",
+                    (_POLICY_SETTINGS_KEY,),
+                ).fetchone()
+                tx_policy = _parse_strict_policy(str(pol_row[0]) if pol_row else None)
+                if not tx_policy.memory_enabled or tx_policy.memory_capture_mode == "manual_only":
+                    raise MemoryConflictError(
+                        "Memory settings no longer permit confirming extracted proposals.",
+                        code="STALE_PROPOSAL",
+                    )
+                if proposal.source_conversation_id is not None:
+                    conv_ok = conn.execute(
+                        "SELECT 1 FROM conversations WHERE id = ?",
+                        (proposal.source_conversation_id,),
+                    ).fetchone()
+                    if conv_ok is None:
+                        raise MemoryConflictError(
+                            "Proposal conversation provenance no longer exists.",
+                            code="STALE_PROPOSAL",
+                        )
+                    if proposal.source_message_id is not None:
+                        msg_ok = conn.execute(
+                            "SELECT 1 FROM messages WHERE id = ? AND conversation_id = ?",
+                            (proposal.source_message_id, proposal.source_conversation_id),
+                        ).fetchone()
+                        if msg_ok is None:
+                            raise MemoryConflictError(
+                                "Proposal message provenance no longer exists.",
+                                code="STALE_PROPOSAL",
+                            )
+
             saved = await self._memory_service.create_memory(
                 create_req,
                 approval_token=approval_token,
                 session_id=owner_sid,
                 claimed_incognito=claimed_incognito,
                 trusted_context=trusted_context,
+                extra_in_tx_guard=_proposal_in_tx_guard,
             )
-        except BaseException:
-            self._proposals.release_claim(proposal_id, owner_session_id=owner_sid)
+        except BaseException as exc:
+            if stale_evict or (
+                isinstance(exc, MemoryConflictError) and exc.code == "STALE_PROPOSAL"
+            ):
+                self._proposals.finalize_commit(proposal_id, owner_session_id=owner_sid)
+            else:
+                self._proposals.release_claim(proposal_id, owner_session_id=owner_sid)
             raise
 
         self._proposals.finalize_commit(proposal_id, owner_session_id=owner_sid)
@@ -843,16 +1217,66 @@ class MemoryExtractionOrchestrator:
         owner_sid = _require_proposal_session_id(session_id)
         return self._proposals.dismiss(proposal_id, owner_session_id=owner_sid)
 
-    async def shutdown(self) -> None:
-        """Cancel all active background extraction tasks and clear volatile proposals on exit."""
+    def purge_session_data(self, session_id: str) -> int:
+        """Purge all volatile proposals and turn-tracking entries for an ended session."""
+        removed = self._proposals.clear_for_session(session_id)
+        for key in [k for k in self._processed_turns if k[0] == session_id]:
+            self._processed_turns.pop(key, None)
+        return removed
+
+    def stop_accepting(self) -> None:
+        """Immediately reject new background extraction scheduling."""
         self._accepting = False
-        pending = list(self._active_tasks.values())
-        for task in pending:
-            if not task.done():
+
+    async def shutdown(self, *, timeout_seconds: float = 2.0) -> None:
+        """
+        Cancel pre-commit background extraction tasks, await within a bounded timeout
+        using `asyncio.wait` (never blocking indefinitely on CancelledError-suppressing
+        tasks), preserve unfinished task tracking without false completion claims, and
+        clear volatile proposals cleanly on exit.
+        """
+        self._accepting = False
+        pending_items = [
+            (key, task) for key, task in list(self._active_tasks.items()) if not task.done()
+        ]
+        for key, task in pending_items:
+            if key not in self._committing_turn_keys:
                 task.cancel()
-        if pending:
-            with contextlib.suppress(Exception):
-                await asyncio.gather(*pending, return_exceptions=True)
-        self._active_tasks.clear()
-        self._in_flight_turns.clear()
+
+        pending_tasks = [task for _key, task in pending_items]
+        effective_timeout = max(0.01, float(timeout_seconds))
+
+        if pending_tasks:
+            done, not_done = await asyncio.wait(
+                pending_tasks,
+                timeout=effective_timeout,
+            )
+
+            def _consume(done_t: asyncio.Task[ExtractionRunResponse]) -> None:
+                self._shutdown_monitored_tasks.discard(done_t)
+                if not done_t.cancelled():
+                    with contextlib.suppress(Exception):
+                        _ = done_t.exception()
+
+            for key, task in pending_items:
+                if task in done:
+                    self._active_tasks.pop(key, None)
+
+            for done_t in done:
+                _consume(done_t)
+
+            if not_done:
+                logger.warning(
+                    "Extraction shutdown timeout (%.2fs) reached with %d uncooperative "
+                    "task(s) still running; database persistence remains fenced.",
+                    effective_timeout,
+                    len(not_done),
+                )
+                for late_t in not_done:
+                    late_t.cancel()
+                    if late_t not in self._shutdown_monitored_tasks:
+                        self._shutdown_monitored_tasks.add(late_t)
+                        late_t.add_done_callback(_consume)
+        for key in [k for k, t in list(self._active_tasks.items()) if t.done()]:
+            self._active_tasks.pop(key, None)
         self._proposals.clear()

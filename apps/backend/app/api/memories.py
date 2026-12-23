@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
+import secrets
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Request, status
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Path, Query, Request, status
+from pydantic import ValidationError
 
+from app.core.lifecycle import ActiveOperationTracker, TrackedOperation
 from app.core.security import verify_bearer_auth, verify_loopback_host
 from app.memory.exceptions import MemoryNotFoundError, MemoryServiceError
 from app.memory.extractor import (
@@ -26,6 +30,8 @@ from app.memory.schemas import (
     MemoryResponse,
     MemorySearchRequest,
     MemorySearchResponse,
+    MemorySettingsResponse,
+    MemorySettingsUpdateRequest,
     MemoryStatus,
     MemoryUpdateRequest,
 )
@@ -49,6 +55,10 @@ def _get_memory_service(request: Request) -> MemoryService:
 
 def _get_memory_extractor(request: Request) -> MemoryExtractionOrchestrator:
     return request.app.state.memory_extractor  # type: ignore[no-any-return]
+
+
+def _get_operation_tracker(request: Request) -> ActiveOperationTracker | None:
+    return getattr(request.app.state, "active_operations", None)
 
 
 def _ensure_accepting(request: Request) -> None:
@@ -305,6 +315,93 @@ async def dismiss_pending_proposal(
         return MemoryDeleteResponse(id=validated_id, deleted=True)
     except (MemoryServiceError, StorageError) as exc:
         raise _map_exception(exc) from exc
+
+
+@router.get("/settings", response_model=MemorySettingsResponse)
+async def get_memory_settings(
+    http_request: Request,
+    x_saarthi_session_id: str | None = Header(default=None),
+    x_saarthi_incognito: str | None = Header(default=None),
+) -> MemorySettingsResponse:
+    """Return persistent memory settings in Normal mode (403 INCOGNITO_ACTIVE in Incognito)."""
+    _ensure_accepting(http_request)
+    svc = _get_memory_service(http_request)
+    sid, claimed_incog = _parse_incognito_headers(x_saarthi_session_id, x_saarthi_incognito)
+    tracker = _get_operation_tracker(http_request)
+    cancel_ev = asyncio.Event()
+    op: TrackedOperation | None = (
+        tracker.register(
+            op_id=f"mem_settings_get:{secrets.token_hex(6)}",
+            kind="memory",
+            cancel_event=cancel_ev,
+        )
+        if tracker is not None
+        else None
+    )
+    try:
+        return await svc.get_settings(session_id=sid, claimed_incognito=claimed_incog)
+    except (MemoryServiceError, StorageError) as exc:
+        logger.warning(
+            "Memory settings read rejected code=%s", getattr(exc, "code", type(exc).__name__)
+        )
+        raise _map_exception(exc) from exc
+    finally:
+        if tracker is not None:
+            tracker.finish(op)
+
+
+@router.patch("/settings", response_model=MemorySettingsResponse)
+async def patch_memory_settings(
+    http_request: Request,
+    raw_body: object = Body(...),
+    x_saarthi_session_id: str | None = Header(default=None),
+    x_saarthi_incognito: str | None = Header(default=None),
+) -> MemorySettingsResponse:
+    """Atomically apply partial updates to persistent memory settings in Normal mode."""
+    _ensure_accepting(http_request)
+    try:
+        payload = MemorySettingsUpdateRequest.model_validate(raw_body)
+    except ValidationError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={
+                "code": "INVALID_SETTINGS_UPDATE",
+                "message": "Invalid memory settings update payload.",
+            },
+        ) from exc
+
+    svc = _get_memory_service(http_request)
+    sid, claimed_incog = _parse_incognito_headers(x_saarthi_session_id, x_saarthi_incognito)
+    tracker = _get_operation_tracker(http_request)
+    cancel_ev = asyncio.Event()
+    op: TrackedOperation | None = (
+        tracker.register(
+            op_id=f"mem_settings_patch:{secrets.token_hex(6)}",
+            kind="memory",
+            cancel_event=cancel_ev,
+        )
+        if tracker is not None
+        else None
+    )
+    try:
+        updated = await svc.update_settings(
+            payload,
+            session_id=sid,
+            claimed_incognito=claimed_incog,
+        )
+        logger.info(
+            "Memory settings updated fields=%s",
+            sorted(payload.model_fields_set),
+        )
+        return updated
+    except (MemoryServiceError, StorageError) as exc:
+        logger.warning(
+            "Memory settings update rejected code=%s", getattr(exc, "code", type(exc).__name__)
+        )
+        raise _map_exception(exc) from exc
+    finally:
+        if tracker is not None:
+            tracker.finish(op)
 
 
 @router.get("/{memory_id}", response_model=MemoryResponse)

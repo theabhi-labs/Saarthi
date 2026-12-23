@@ -8,7 +8,7 @@ from google.genai import types
 from pydantic import BaseModel
 
 from app.ai.schemas import ConversationTurnMessage, MemoryExtractionPromptInput
-from app.ai.system_prompt import SAARTHI_SYSTEM_INSTRUCTION
+from app.ai.system_prompt import build_saarthi_system_instruction
 
 DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
 
@@ -85,10 +85,14 @@ def to_gemini_contents(turns: list[ConversationTurnMessage]) -> list[types.Conte
     return contents
 
 
-def build_generate_config(temperature: float | None = None) -> types.GenerateContentConfig:
+def build_generate_config(
+    temperature: float | None = None,
+    *,
+    memory_context: str | None = None,
+) -> types.GenerateContentConfig:
     """Construct GenerateContentConfig with backend-enforced Saarthi system instruction."""
     return types.GenerateContentConfig(
-        system_instruction=SAARTHI_SYSTEM_INSTRUCTION,
+        system_instruction=build_saarthi_system_instruction(memory_context),
         temperature=0.6 if temperature is None else temperature,
     )
 
