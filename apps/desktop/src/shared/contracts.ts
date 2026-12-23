@@ -116,11 +116,28 @@ export interface ChatUsagePayload {
   totalTokens: number | null;
 }
 
+export interface ChatCitationItem {
+  schemaVersion: 1;
+  citationId: string;
+  orderIndex: number;
+  category: string;
+  label: string;
+  updatedAt: string;
+  pinned: boolean;
+}
+
 export type ChatStreamEvent =
   | {
       type: 'delta';
       requestId: string;
       delta: string;
+    }
+  | {
+      type: 'citations';
+      requestId: string;
+      schemaVersion: 1;
+      attributionMode: 'context_provided';
+      citations: ChatCitationItem[];
     }
   | {
       type: 'complete';

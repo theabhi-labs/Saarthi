@@ -65,6 +65,13 @@ function createId(): string {
   return `msg-${String(Date.now())}-${String(Math.random()).slice(2, 8)}`;
 }
 
+function stripMessageCitations(msg: ChatMessage): ChatMessage {
+  const clean: ChatMessage = { ...msg };
+  delete clean.citations;
+  delete clean.attributionMode;
+  return clean;
+}
+
 export const useChatStore = create<ChatState>((set, get) => ({
   messages: [],
   isThinking: false,
@@ -162,6 +169,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
           isSimulated: reply.isSimulated,
           ...(reply.provider ? { provider: reply.provider } : {}),
           ...(reply.model ? { model: reply.model } : {}),
+          ...(reply.citations && reply.citations.length > 0
+            ? {
+                citations: reply.citations,
+                attributionMode: reply.attributionMode ?? 'context_provided',
+              }
+            : {}),
           isStreaming: false,
         };
         set((state) => ({
@@ -186,6 +199,12 @@ export const useChatStore = create<ChatState>((set, get) => ({
                   isSimulated: reply.isSimulated,
                   ...(reply.provider ? { provider: reply.provider } : {}),
                   ...(reply.model ? { model: reply.model } : {}),
+                  ...(reply.citations && reply.citations.length > 0
+                    ? {
+                        citations: reply.citations,
+                        attributionMode: reply.attributionMode ?? 'context_provided',
+                      }
+                    : {}),
                   isStreaming: false,
                 }
               : m
@@ -203,7 +222,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
       if (controller.signal.aborted) {
         set((state) => ({
           messages: state.messages.map((m) =>
-            m.id === assistantMsgId ? { ...m, isStreaming: false, isPartial: true } : m
+            m.id === assistantMsgId
+              ? { ...stripMessageCitations(m), isStreaming: false, isPartial: true }
+              : m
           ),
           isThinking: false,
           isStreaming: false,
@@ -220,7 +241,9 @@ export const useChatStore = create<ChatState>((set, get) => ({
       set((state) => ({
         messages: state.messages.some((m) => m.id === assistantMsgId)
           ? state.messages.map((m) =>
-              m.id === assistantMsgId ? { ...m, isStreaming: false, isPartial: true } : m
+              m.id === assistantMsgId
+                ? { ...stripMessageCitations(m), isStreaming: false, isPartial: true }
+                : m
             )
           : state.messages,
         isThinking: false,
@@ -247,7 +270,7 @@ export const useChatStore = create<ChatState>((set, get) => ({
     }
     set((state) => ({
       messages: state.messages.map((m) =>
-        m.isStreaming ? { ...m, isStreaming: false, isPartial: true } : m
+        m.isStreaming ? { ...stripMessageCitations(m), isStreaming: false, isPartial: true } : m
       ),
       isThinking: false,
       isStreaming: false,

@@ -1,4 +1,4 @@
-import type { ChatTurnInput } from '@shared/contracts';
+import type { ChatCitationItem, ChatTurnInput } from '@shared/contracts';
 import { desktopBridge } from './desktopBridge';
 
 export interface ChatResponsePayload {
@@ -8,6 +8,8 @@ export interface ChatResponsePayload {
   provider?: string;
   model?: string;
   finishReason?: string | null;
+  citations?: ChatCitationItem[];
+  attributionMode?: 'context_provided';
 }
 
 export interface ChatStreamHandlers {
@@ -161,6 +163,8 @@ export class BackendSaarthiChatService implements ChatAssistantService {
 
     return new Promise<ChatResponsePayload>((resolve, reject) => {
       let accumulated = '';
+      let stagedCitations: ChatCitationItem[] = [];
+      let stagedAttributionMode: 'context_provided' | null = null;
       let settled = false;
       let unsubscribe: () => void = () => {};
 
@@ -169,12 +173,18 @@ export class BackendSaarthiChatService implements ChatAssistantService {
         signal?.removeEventListener('abort', handleAbort);
       };
 
+      const clearStagedCitations = (): void => {
+        stagedCitations = [];
+        stagedAttributionMode = null;
+      };
+
       const finishResolve = (payload: ChatResponsePayload): void => {
         if (settled) {
           return;
         }
         settled = true;
         cleanup();
+        clearStagedCitations();
         resolve(payload);
       };
 
@@ -184,10 +194,12 @@ export class BackendSaarthiChatService implements ChatAssistantService {
         }
         settled = true;
         cleanup();
+        clearStagedCitations();
         reject(error);
       };
 
       const handleAbort = (): void => {
+        clearStagedCitations();
         void desktopBridge.cancelChatStream(requestId);
         finishReject(
           new ChatStreamError('Generation cancelled by user.', {
@@ -207,7 +219,17 @@ export class BackendSaarthiChatService implements ChatAssistantService {
           handlers.onDelta?.(event.delta);
           return;
         }
+        if (event.type === 'citations') {
+          if (signal?.aborted || settled) {
+            return;
+          }
+          stagedCitations = event.citations.slice(0, 5);
+          stagedAttributionMode = event.attributionMode;
+          return;
+        }
         if (event.type === 'complete') {
+          const finalCitations = stagedCitations;
+          const finalMode = stagedAttributionMode;
           finishResolve({
             content: accumulated,
             isSimulated: event.provider === 'mock',
@@ -218,17 +240,23 @@ export class BackendSaarthiChatService implements ChatAssistantService {
             provider: event.provider,
             model: event.model,
             finishReason: event.finishReason,
+            ...(finalCitations.length > 0
+              ? {
+                  citations: finalCitations,
+                  attributionMode: finalMode ?? 'context_provided',
+                }
+              : {}),
           });
           return;
-        } else {
-          finishReject(
-            new ChatStreamError(event.message, {
-              code: event.code,
-              retryable: event.retryable,
-              partialContent: accumulated,
-            })
-          );
         }
+        clearStagedCitations();
+        finishReject(
+          new ChatStreamError(event.message, {
+            code: event.code,
+            retryable: event.retryable,
+            partialContent: accumulated,
+          })
+        );
       });
 
       signal?.addEventListener('abort', handleAbort, { once: true });

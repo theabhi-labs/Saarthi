@@ -1,3 +1,5 @@
+import type { ChatCitationItem } from '@shared/contracts';
+
 export type NavSectionId =
   | 'home'
   | 'assistant'
@@ -24,6 +26,8 @@ export interface ChatMessage {
   model?: string;
   isStreaming?: boolean;
   isPartial?: boolean;
+  citations?: ChatCitationItem[];
+  attributionMode?: 'context_provided';
 }
 
 export interface ChatErrorState {

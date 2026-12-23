@@ -1,10 +1,12 @@
 import http from 'node:http';
+import { StringDecoder } from 'node:string_decoder';
 import type { WebContents } from 'electron';
 import {
   IPC_CHANNELS,
   type AiProviderStatusPayload,
   type AiStatusCode,
   type ChatCancelAck,
+  type ChatCitationItem,
   type ChatStreamAck,
   type ChatStreamEvent,
   type ChatStreamRequestPayload,
@@ -12,6 +14,18 @@ import {
 } from '../shared/contracts';
 import type { SidecarConnectionConfig } from './sidecar';
 import { assertValidMainSessionId, type MainSessionIdentity } from './sessionIdentity';
+
+const MAX_SSE_BUFFER_BYTES = 65_536;
+const MAX_CITATIONS_PER_TURN = 5;
+const ALLOWED_CITATION_ITEM_KEYS = new Set([
+  'schema_version',
+  'citation_id',
+  'order_index',
+  'category',
+  'label',
+  'updated_at',
+  'pinned',
+]);
 
 interface RawAiStatusResponse {
   provider?: unknown;
@@ -66,6 +80,96 @@ function parseUsage(raw: unknown): ChatUsagePayload | null {
     outputTokens: asNumOrNull(obj['output_tokens']),
     totalTokens: asNumOrNull(obj['total_tokens']),
   };
+}
+
+function parseCitationsPayload(
+  parsed: Record<string, unknown>,
+  expectedRequestId: string
+): ChatCitationItem[] | null {
+  if (parsed['event_type'] !== undefined && parsed['event_type'] !== 'citations') {
+    return null;
+  }
+  if (parsed['request_id'] !== expectedRequestId) {
+    return null;
+  }
+  if (parsed['schema_version'] !== 1) {
+    return null;
+  }
+  if (parsed['attribution_mode'] !== 'context_provided') {
+    return null;
+  }
+  const rawList = parsed['citations'];
+  if (!Array.isArray(rawList) || rawList.length === 0 || rawList.length > MAX_CITATIONS_PER_TURN) {
+    return null;
+  }
+
+  const out: ChatCitationItem[] = [];
+  const seenIds = new Set<string>();
+  const seenOrders = new Set<number>();
+
+  for (const item of rawList) {
+    if (typeof item !== 'object' || item === null || Array.isArray(item)) {
+      return null;
+    }
+    const rec = item as Record<string, unknown>;
+    for (const key of Object.keys(rec)) {
+      if (!ALLOWED_CITATION_ITEM_KEYS.has(key)) {
+        return null;
+      }
+    }
+    if (rec['schema_version'] !== 1) {
+      return null;
+    }
+    const citationId = rec['citation_id'];
+    const orderIndex = rec['order_index'];
+    const category = rec['category'];
+    const label = rec['label'];
+    const updatedAt = rec['updated_at'];
+    const pinned = rec['pinned'];
+
+    if (
+      typeof citationId !== 'string' ||
+      !/^[A-Za-z0-9_-]{4,64}$/.test(citationId) ||
+      seenIds.has(citationId)
+    ) {
+      return null;
+    }
+    if (
+      typeof orderIndex !== 'number' ||
+      !Number.isInteger(orderIndex) ||
+      orderIndex < 0 ||
+      orderIndex >= MAX_CITATIONS_PER_TURN ||
+      seenOrders.has(orderIndex)
+    ) {
+      return null;
+    }
+    if (typeof category !== 'string' || category.length < 1 || category.length > 32) {
+      return null;
+    }
+    if (typeof label !== 'string' || label.length < 1 || label.length > 32) {
+      return null;
+    }
+    if (typeof updatedAt !== 'string' || updatedAt.length < 1 || updatedAt.length > 64) {
+      return null;
+    }
+    if (typeof pinned !== 'boolean') {
+      return null;
+    }
+
+    seenIds.add(citationId);
+    seenOrders.add(orderIndex);
+    out.push({
+      schemaVersion: 1,
+      citationId,
+      orderIndex,
+      category,
+      label,
+      updatedAt,
+      pinned,
+    });
+  }
+
+  return out;
 }
 
 /**
@@ -297,8 +401,45 @@ export class MainChatBridge {
         }
 
         let sseBuffer = '';
+        const decoder = new StringDecoder('utf8');
+        let citationsAlreadyDelivered = false;
 
-        const processFrame = (rawFrame: string): void => {
+        const failMalformed = (message: string): void => {
+          emitTerminal({
+            type: 'error',
+            requestId: payload.requestId,
+            code: 'malformed_stream',
+            message,
+            retryable: false,
+          });
+          res.destroy();
+          req.destroy();
+        };
+
+        const admitAndEmitNonTerminal = (
+          event: Extract<ChatStreamEvent, { type: 'delta' | 'citations' }>,
+          rawRequestId: unknown
+        ): boolean => {
+          if (
+            terminalEventEmitted ||
+            entry.cancelledByUser ||
+            !this.activeStreams.has(payload.requestId)
+          ) {
+            return false;
+          }
+          if (typeof rawRequestId !== 'string' || rawRequestId !== payload.requestId) {
+            failMalformed('Stream event carried a mismatched or missing request identifier.');
+            return false;
+          }
+          emit(event);
+          return true;
+        };
+
+        const processFrame = (rawFrame: string): boolean => {
+          if (terminalEventEmitted || entry.cancelledByUser) {
+            return false;
+          }
+
           let eventName = 'message';
           const dataLines: string[] = [];
 
@@ -314,21 +455,63 @@ export class MainChatBridge {
           }
 
           if (dataLines.length === 0) {
-            return;
+            return true;
           }
 
           const parsed = safeParseJson(dataLines.join('\n'));
           if (!parsed) {
-            return;
+            failMalformed('Received malformed JSON in SSE event frame.');
+            return false;
           }
 
-          if (eventName === 'delta' && typeof parsed['delta'] === 'string') {
-            emit({
-              type: 'delta',
-              requestId: payload.requestId,
-              delta: parsed['delta'],
-            });
+          if (eventName === 'delta') {
+            if (citationsAlreadyDelivered) {
+              failMalformed('Received delta event after memory citations frame.');
+              return false;
+            }
+            if (typeof parsed['delta'] !== 'string') {
+              failMalformed('Malformed stream delta payload.');
+              return false;
+            }
+            return admitAndEmitNonTerminal(
+              {
+                type: 'delta',
+                requestId: payload.requestId,
+                delta: parsed['delta'],
+              },
+              parsed['request_id']
+            );
+          } else if (eventName === 'citations') {
+            if (citationsAlreadyDelivered) {
+              failMalformed('Received duplicate memory citations event.');
+              return false;
+            }
+            const parsedCitations = parseCitationsPayload(parsed, payload.requestId);
+            if (!parsedCitations) {
+              failMalformed('Received invalid memory citations payload.');
+              return false;
+            }
+            citationsAlreadyDelivered = true;
+            return admitAndEmitNonTerminal(
+              {
+                type: 'citations',
+                requestId: payload.requestId,
+                schemaVersion: 1,
+                attributionMode: 'context_provided',
+                citations: parsedCitations,
+              },
+              parsed['request_id']
+            );
           } else if (eventName === 'complete') {
+            if (
+              typeof parsed['request_id'] !== 'string' ||
+              parsed['request_id'] !== payload.requestId
+            ) {
+              failMalformed(
+                'Stream completion event carried a missing or mismatched request identifier.'
+              );
+              return false;
+            }
             emitTerminal({
               type: 'complete',
               requestId: payload.requestId,
@@ -338,7 +521,18 @@ export class MainChatBridge {
                 typeof parsed['finish_reason'] === 'string' ? parsed['finish_reason'] : null,
               usage: parseUsage(parsed['usage']),
             });
+            res.destroy();
+            return false;
           } else if (eventName === 'error') {
+            if (
+              typeof parsed['request_id'] !== 'string' ||
+              parsed['request_id'] !== payload.requestId
+            ) {
+              failMalformed(
+                'Stream error event carried a missing or mismatched request identifier.'
+              );
+              return false;
+            }
             emitTerminal({
               type: 'error',
               requestId: payload.requestId,
@@ -349,26 +543,47 @@ export class MainChatBridge {
                   : 'An error occurred while generating a response.',
               retryable: Boolean(parsed['retryable']),
             });
+            res.destroy();
+            return false;
           }
+          return true;
         };
 
         res.on('data', (chunk: Buffer) => {
-          sseBuffer += chunk.toString('utf-8');
+          if (terminalEventEmitted || entry.cancelledByUser) {
+            return;
+          }
+          sseBuffer += decoder.write(chunk);
+          if (Buffer.byteLength(sseBuffer, 'utf8') > MAX_SSE_BUFFER_BYTES) {
+            failMalformed('SSE stream exceeded maximum allowed frame buffer size.');
+            return;
+          }
           const frames = sseBuffer.split(/\r?\n\r?\n/);
           sseBuffer = frames.pop() ?? '';
           for (const frame of frames) {
-            processFrame(frame);
+            if (!processFrame(frame)) {
+              break;
+            }
           }
         });
 
         res.on('end', () => {
-          const entry = this.activeStreams.get(payload.requestId);
+          const currentEntry = this.activeStreams.get(payload.requestId);
           this.activeStreams.delete(payload.requestId);
-          if (sseBuffer.trim().length > 0) {
-            processFrame(sseBuffer);
+          const trailing = sseBuffer + decoder.end();
+          if (
+            !terminalEventEmitted &&
+            !currentEntry?.cancelledByUser &&
+            trailing.trim().length > 0
+          ) {
+            if (Buffer.byteLength(trailing, 'utf8') > MAX_SSE_BUFFER_BYTES) {
+              failMalformed('SSE trailing frame exceeded maximum allowed buffer size.');
+              return;
+            }
+            processFrame(trailing);
           }
           if (!terminalEventEmitted) {
-            if (entry?.cancelledByUser) {
+            if (currentEntry?.cancelledByUser) {
               emitTerminal({
                 type: 'error',
                 requestId: payload.requestId,
